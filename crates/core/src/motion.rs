@@ -174,7 +174,7 @@ pub struct Stabilization {
 
 impl Default for Stabilization {
     fn default() -> Self {
-        Self { heading: Heading::Follow, smoothness: 1., horizon_lock: 1., sync_offset: 0. }
+        Self { heading: Heading::Follow, smoothness: 0.3, horizon_lock: 0.5, sync_offset: 0. }
     }
 }
 
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn level_and_steady() {
-        let options = Stabilization { smoothness: 2., ..Default::default() };
+        let options = Stabilization { smoothness: 2., horizon_lock: 1., ..Default::default() };
         let track = Track::new(&wobble(), &options);
         let reference = track.view[2000].column(2);
         for i in (1000..3000).step_by(50) {
@@ -325,12 +325,13 @@ mod tests {
     fn slow_turn_is_followed() {
         let motion =
             Motion { gyro: readings(|_| [0., 0.2, 0.]), accel: readings(|_| [0., 9.81, 0.]) };
-        let track = Track::new(&motion, &Stabilization::default());
+        let level = Stabilization { smoothness: 1., horizon_lock: 1., ..Default::default() };
+        let track = Track::new(&motion, &level);
         let i = 2000;
         assert!(angle(track.view[i].column(2), track.camera[i].column(2)) < 0.5);
         // Positive rates about the up axis turn right, like positive yaw.
         assert!(track.camera[200].column(2)[0] > 0.1);
-        let fixed = Stabilization { heading: Heading::Fixed, ..Default::default() };
+        let fixed = Stabilization { heading: Heading::Fixed, ..level };
         let track = Track::new(&motion, &fixed);
         assert_eq!(track.view[0], track.view[i]);
     }

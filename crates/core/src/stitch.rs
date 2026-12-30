@@ -40,6 +40,8 @@ impl Default for View {
 
 /// Number of places around the seam that get their own correction.
 pub const SECTORS: usize = 32;
+/// Images at least twice this wide get an interpolated lookup.
+const GRID_COLUMNS: usize = 480;
 /// How far from the seam the local corrections reach, in degrees.
 const LOCAL_REACH_DEG: f64 = 40.;
 
@@ -101,10 +103,19 @@ struct Entry {
     reach: f32,
 }
 
-/// Precomputed lookup for one plane size. Reusable while the view stays the same.
+/// Lookup from an output plane to the lens images, for one view.
+///
+/// It changes smoothly across the image, so it is worked out in full only on a
+/// grid. Everything in between is interpolated row by row while rendering.
 pub struct StitchMap {
-    w: usize,
-    entries: Vec<Entry>,
+    size: (usize, usize),
+    step: usize,
+    nodes_x: usize,
+    /// Front x and y, back x and y, difference between the angles to the two
+    /// lens axes, and position around the seam.
+    nodes: Vec<[f32; 6]>,
+    view: View,
+    aspect: f64,
 }
 
 impl StitchMap {
@@ -121,29 +132,69 @@ impl StitchMap {
     ) -> Self {
         let front = Lens::front(cal, src.0, src.1);
         let back = Lens::back(cal, src.0, src.1);
-        let aspect = size.0 as f64 / size.1 as f64;
         let k = [src_plane.0 as f64 / src.0 as f64, src_plane.1 as f64 / src.1 as f64];
         let to_plane = |h: Hit| [(h.x * k[0] - 0.5) as f32, (h.y * k[1] - 0.5) as f32];
-        let (w, h) = plane;
-        let blank =
-            Entry { front: [0.; 2], back: [0.; 2], front_weight: 0., sector: 0., reach: 0. };
-        let mut entries = vec![blank; w * h];
-        entries.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
-            for (x, e) in row.iter_mut().enumerate() {
-                let (u, v) = ((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
-                let dir = view.rotation.apply(view.projection.direction(u, v, aspect));
+        let step = (plane.0 / GRID_COLUMNS).clamp(1, 8);
+        let nodes_x = plane.0.div_ceil(step) + 1;
+        let mut map = Self {
+            size: plane,
+            step,
+            nodes_x,
+            nodes: Vec::new(),
+            view: *view,
+            aspect: size.0 as f64 / size.1 as f64,
+        };
+        let mut nodes = vec![[0f32; 6]; nodes_x * (plane.1.div_ceil(step) + 1)];
+        nodes.par_chunks_mut(nodes_x).enumerate().for_each(|(j, row)| {
+            for (i, node) in row.iter_mut().enumerate() {
+                let dir = map.direction(i * step, j * step);
                 let (f, b) = (front.project(dir), back.project(dir));
-                *e = Entry {
-                    front: to_plane(f),
-                    back: to_plane(b),
-                    front_weight: weight(b.angle_deg - f.angle_deg, view.feather_deg),
-                    sector: sector(dir),
-                    reach: 1.
-                        - smoothstep((b.angle_deg - f.angle_deg).abs() / 2. / LOCAL_REACH_DEG),
-                };
+                let ([fx, fy], [bx, by]) = (to_plane(f), to_plane(b));
+                *node = [fx, fy, bx, by, (b.angle_deg - f.angle_deg) as f32, sector(dir)];
             }
         });
-        Self { w, entries }
+        map.nodes = nodes;
+        map
+    }
+
+    fn direction(&self, x: usize, y: usize) -> Vec3 {
+        let u = (x as f64 + 0.5) / self.size.0 as f64;
+        let v = (y as f64 + 0.5) / self.size.1 as f64;
+        self.view.rotation.apply(self.view.projection.direction(u, v, self.aspect))
+    }
+
+    /// Calls `each` with the lookup for every pixel of a row, in order.
+    fn row(&self, y: usize, mut each: impl FnMut(usize, Entry)) {
+        let (w, step) = (self.size.0, self.step);
+        let (j, ty) = (y / step, (y % step) as f32 / step as f32);
+        let above = &self.nodes[j * self.nodes_x..][..self.nodes_x];
+        let below = &self.nodes[(j + 1) * self.nodes_x..][..self.nodes_x];
+        let side = |i: usize| -> [f32; 6] {
+            std::array::from_fn(|k| above[i][k] + (below[i][k] - above[i][k]) * ty)
+        };
+        let mut left = side(0);
+        for i in 0..w.div_ceil(step) {
+            let right = side(i + 1);
+            // The seam position jumps from its end back to 0 somewhere.
+            let around = [above[i][5], above[i + 1][5], below[i][5], below[i + 1][5]];
+            let low = around.iter().copied().fold(f32::MAX, f32::min);
+            let high = around.iter().copied().fold(f32::MIN, f32::max);
+            let jump = high - low > SECTORS as f32 / 4.;
+            for x in i * step..((i + 1) * step).min(w) {
+                let tx = (x - i * step) as f32 / step as f32;
+                let v: [f32; 6] = std::array::from_fn(|k| left[k] + (right[k] - left[k]) * tx);
+                let diff = v[4] as f64;
+                let entry = Entry {
+                    front: [v[0], v[1]],
+                    back: [v[2], v[3]],
+                    front_weight: weight(diff, self.view.feather_deg),
+                    sector: if jump { sector(self.direction(x, y)) } else { v[5] },
+                    reach: 1. - smoothstep(diff.abs() / 2. / LOCAL_REACH_DEG),
+                };
+                each(x, entry);
+            }
+            left = right;
+        }
     }
 
     pub fn render(
@@ -153,12 +204,14 @@ impl StitchMap {
         light: &Brightness,
         kind: PlaneKind,
     ) -> Plane {
-        let mut out = Plane::new(self.w, self.entries.len() / self.w.max(1), 0);
-        out.data.par_chunks_mut(self.w.max(1)).enumerate().for_each(|(y, row)| {
-            let entries = &self.entries[y * self.w..];
-            for (px, e) in row.iter_mut().zip(entries) {
+        let mut out = Plane::new(self.size.0, self.size.1, 0);
+        // Away from the seam the correction is the same everywhere.
+        let far = (light.overall / 2.).exp();
+        out.data.par_chunks_mut(self.size.0.max(1)).enumerate().for_each(|(y, row)| {
+            self.row(y, |x, e| {
                 let w = e.front_weight;
-                let gain = (light.at(e.sector, e.reach) / 2.).exp();
+                let gain =
+                    if e.reach > 0. { (light.at(e.sector, e.reach) / 2.).exp() } else { far };
                 let mut v = 0.;
                 if w > 0. {
                     v += w * adjust(bicubic(front, e.front), gain.recip(), kind);
@@ -166,8 +219,8 @@ impl StitchMap {
                 if w < 1. {
                     v += (1. - w) * adjust(bicubic(back, e.back), gain, kind);
                 }
-                *px = v.round().clamp(0., 255.) as u8;
-            }
+                row[x] = v.round().clamp(0., 255.) as u8;
+            });
         });
         out
     }

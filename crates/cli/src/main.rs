@@ -50,6 +50,16 @@ enum Heading {
     Fixed,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Style {
+    /// Light smoothing, keeps some of the camera's movement and tilt
+    Natural,
+    /// Smooth, with a level horizon
+    Steady,
+    /// Very smooth, with a level horizon
+    Glide,
+}
+
 #[derive(ClapArgs)]
 struct StitchArgs {
     front: PathBuf,
@@ -80,13 +90,18 @@ struct StitchArgs {
     /// Direction of the steadied view: follow the camera, or stay as at the start
     #[arg(long, value_enum, default_value = "follow", requires = "stabilize")]
     heading: Heading,
-    /// Seconds of smoothing, from 0 (follow every movement) to about 5 (glide)
-    #[arg(long, default_value_t = 1., requires = "stabilize")]
-    smoothness: f64,
-    /// How level to keep the horizon, from 0 (tilts with the camera) to 100
-    #[arg(long, default_value_t = 100, requires = "stabilize",
+    /// Ready-made stabilisation settings
+    #[arg(long, value_enum, default_value = "natural", requires = "stabilize")]
+    style: Style,
+    /// Seconds of smoothing, from 0 (follow every movement) to about 5 (glide);
+    /// replaces the style's value
+    #[arg(long, requires = "stabilize")]
+    smoothness: Option<f64>,
+    /// How level to keep the horizon, from 0 (tilts with the camera) to 100;
+    /// replaces the style's value
+    #[arg(long, requires = "stabilize",
           value_parser = clap::value_parser!(u8).range(0..=100))]
-    horizon_lock: u8,
+    horizon_lock: Option<u8>,
     /// Shift the motion data if it is out of step with the picture, in ms
     #[arg(long, default_value_t = 0., allow_negative_numbers = true, requires = "stabilize")]
     sync_ms: f64,
@@ -179,7 +194,13 @@ fn stitch(a: StitchArgs) -> Result<(), Box<dyn Error>> {
         None => (Projection::Equirectangular, width / 2),
     };
     let track = if a.stabilize {
-        if !(0.0..=60.0).contains(&a.smoothness) || !(-1000.0..=1000.0).contains(&a.sync_ms) {
+        let (smoothness, horizon) = match a.style {
+            Style::Natural => (0.3, 50),
+            Style::Steady => (1., 100),
+            Style::Glide => (4., 100),
+        };
+        let smoothness = a.smoothness.unwrap_or(smoothness);
+        if !(0.0..=60.0).contains(&smoothness) || !(-1000.0..=1000.0).contains(&a.sync_ms) {
             return Err("--smoothness must be 0 to 60 and --sync-ms -1000 to 1000".into());
         }
         let motion = Motion::read(&mut File::open(&a.front)?)?;
@@ -188,8 +209,8 @@ fn stitch(a: StitchArgs) -> Result<(), Box<dyn Error>> {
                 Heading::Follow => motion::Heading::Follow,
                 Heading::Fixed => motion::Heading::Fixed,
             },
-            smoothness: a.smoothness,
-            horizon_lock: a.horizon_lock as f64 / 100.,
+            smoothness,
+            horizon_lock: a.horizon_lock.unwrap_or(horizon) as f64 / 100.,
             sync_offset: a.sync_ms / 1000.,
         };
         Some(Track::new(&motion, &options))

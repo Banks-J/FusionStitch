@@ -40,6 +40,8 @@ fn stitches_synthetic_scene() {
     for (projection, rotation, size) in [
         (Projection::Equirectangular, Mat3::IDENTITY, (800, 400)),
         (Projection::Equirectangular, Mat3::from_view(30., 20., 10.), (800, 400)),
+        // Large enough for the lookup to be interpolated.
+        (Projection::Equirectangular, Mat3::from_view(-70., 35., 80.), (3840, 1920)),
         (flat, Mat3::from_view(90., -10., 5.), (640, 360)),
     ] {
         let view = View { projection, rotation, ..View::default() };

@@ -17,6 +17,8 @@ One Rust program does the work and serves the web interface.
 1. For each output pixel, find the direction it shows (`geom.rs`).
 2. Find where that direction lands in each lens image, using the camera's own
    calibration (`lens.rs`).
+   The lookup is worked out on a grid and interpolated, because steadied video
+   needs a new one for every frame.
 3. Sample with bicubic interpolation and blend across the seam (`stitch.rs`).
 
 Rotation, stabilisation and reframing all happen in step 1. Each source image is
@@ -91,6 +93,7 @@ steadier view from it.
 | Option | Effect |
 | --- | --- |
 | `--stabilize` | Turns it on |
+| `--style` | `natural` (default: 0.3 s, horizon 50), `steady` (1 s, 100) or `glide` (4 s, 100) |
 | `--smoothness` | Seconds of smoothing: 0 follows every movement, about 5 glides |
 | `--horizon-lock` | 100 keeps the horizon level, 0 tilts with the camera |
 | `--heading fixed` | Keeps facing the starting direction. Heading drifts slowly, as nothing corrects it |

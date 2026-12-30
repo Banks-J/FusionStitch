@@ -98,13 +98,20 @@ fn plane_sizes((w, h): (usize, usize)) -> [(usize, usize); 3] {
 }
 
 /// Decodes on its own thread, a few frames ahead.
-fn decode(path: &Path, size: (usize, usize)) -> Result<Receiver<Result<Frame>>> {
+fn decode(
+    path: &Path,
+    size: (usize, usize),
+    limit: Option<u64>,
+) -> Result<Receiver<Result<Frame>>> {
     let mut c = ffmpeg("ffmpeg");
     c.arg("-i").arg(file_arg(path));
     // The camera records full-range 4:2:0; keep it untouched.
     c.args(["-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "yuvj420p"])
-        .args(["-f", "rawvideo", "pipe:1"])
         .stdout(Stdio::piped());
+    if let Some(n) = limit {
+        c.args(["-frames:v", &n.to_string()]);
+    }
+    c.args(["-f", "rawvideo", "pipe:1"]);
     let mut child = start(c)?;
     let mut pipe = child.stdout.take().expect("stdout is piped");
     let (tx, rx) = sync_channel(3);
@@ -191,7 +198,8 @@ pub fn stitch(
         _ => job.limit,
     };
 
-    let (front_rx, back_rx) = (decode(&job.front, src)?, decode(&job.back, src)?);
+    let (front_rx, back_rx) =
+        (decode(&job.front, src, job.limit)?, decode(&job.back, src, job.limit)?);
     let mut encoder = encode(job, &info.fps)?;
     let mut sink = encoder.stdin.take().expect("stdin is piped");
     let mut done = 0;
