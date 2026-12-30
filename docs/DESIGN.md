@@ -33,10 +33,35 @@ and rolling shutter.
 - Recordings are mounted read-only.
 - The root filesystem is read-only, and working files go to `tmpfs`.
 - FFmpeg exchanges frames with the backend through pipes, not files.
-- Finished exports are the only thing written to disk.
-- It runs without root and listens on the local machine only.
+- Exports stream to the browser as a normal download, so nothing is written on
+  the machine running the container. The browser can be on another computer.
+- It runs without root. It listens on the local machine unless network access is
+  turned on, which requires a login.
 
 Swap can still move `tmpfs` contents to disk, unless the host limits it.
+
+## Browser support
+
+Firefox and Chromium-based browsers, including over plain HTTP on a home
+network. That rules out APIs limited to HTTPS or to Chromium, such as WebCodecs,
+WebGPU and the file system picker.
+
+## Streaming exports (planned)
+
+A download can't be changed after it is sent, but MP4 files normally need their
+start updated at the end. The plan is to write the video as a series of
+complete `mdat` boxes followed by the index. That is a standard, unfragmented
+MP4 that never needs seeking. It has to be tested in common players.
+
+## Camera direction (planned)
+
+1. Level the horizon using the accelerometer and gyroscope.
+2. Follow a smoothed version of the camera's own heading. Exports know the whole
+   recording, so smoothing looks ahead as well as back and doesn't lag.
+3. Add the user's offset, such as 180° to face backwards, and any keyframes.
+
+Following the GPS direction of travel could be an option later. GPS is no use
+indoors or when nearly still, so it can't be the only method.
 
 ## 360 metadata
 
