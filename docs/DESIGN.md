@@ -27,12 +27,24 @@ therefore resampled only once, and flat video is not made from an intermediate
 
 Planes are stitched as YUV, without a trip through RGB.
 
-Still open: parallax between the lenses, and rolling shutter.
-
 A small constant yaw error between the lenses remains with factory calibration
 alone. `seam.rs` measures it by matching details that both lenses see in eight
 frames. It separates a turned lens from parallax, because the two shift details
 in different patterns around the seam.
+
+## Close objects at the seam
+
+The lenses sit a few centimetres apart, so close things don't line up. `parallax.rs`
+measures the shift for each degree around the seam in every frame, and moves each
+image by half of it. The shift fades out away from the seam.
+
+- A path around the seam is chosen that matches well without jumping between
+  neighbours. Matches are averaged over time to avoid flicker.
+- Weak matches count for nothing. Something that only one lens sees, such as what is
+  hidden behind a helmet, can't be aligned and is left alone instead of being bent.
+
+On a test clip, the mismatch on sleeves at the seam fell by about a fifth to a
+quarter. Distant things did not change.
 
 ## Matching the lenses' brightness
 
@@ -158,6 +170,12 @@ steadier view from it.
 | `--horizon-lock` | 100 keeps the horizon level, 0 tilts with the camera |
 | `--heading fixed` | Keeps facing the starting direction. Heading drifts slowly, as nothing corrects it |
 | `--sync-ms` | Shifts the motion data if it is out of step |
+
+The sensor reads a picture from top to bottom, not all at once, so movement in the
+meantime bends it. The orientation is therefore worked out at five moments of the
+readout, and each pixel uses the one for its row (`--readout-ms`). The default of
+30 ms comes from one clip: comparing tracked details with the gyroscope gave 36 ± 6 ms,
+and the steadied video had the least vertical shake at 30.
 
 Following the GPS direction of travel could be an option later. GPS is no use
 indoors or when nearly still, so it can't be the only method.

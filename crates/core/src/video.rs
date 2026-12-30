@@ -8,6 +8,7 @@ use crate::{
     geom::Projection,
     motion::Track,
     mux::StreamMuxer,
+    parallax::Aligner,
     seam::{self, SeamFit},
     spherical,
     stitch::{Plane, PlaneKind, StitchMap, View},
@@ -65,8 +66,12 @@ pub struct Job {
     /// Output size; both sides must be even.
     pub size: (usize, usize),
     pub match_exposure: bool,
+    /// Aligns close objects at the seam.
+    pub align_close: bool,
     /// Steadies the view; `view.rotation` is then relative to the steadied one.
     pub track: Option<Track>,
+    /// Seconds the sensor takes to read a frame from top to bottom.
+    pub readout: f64,
     /// Replaces the view's direction where given; has to be in order.
     pub keys: Vec<Keyframe>,
     /// First frame to use.
@@ -277,6 +282,7 @@ struct Stitcher<'a> {
     seconds_per_frame: f64,
     maps: Option<[StitchMap; 2]>,
     exposure: Option<ExposureMatcher>,
+    aligner: Option<Aligner>,
     front: Receiver<Result<Frame>>,
     back: Receiver<Result<Frame>>,
     done: u64,
@@ -293,6 +299,7 @@ impl<'a> Stitcher<'a> {
             seconds_per_frame: frame_seconds(&info.fps)?,
             maps: None,
             exposure: job.match_exposure.then(|| ExposureMatcher::new(cal, src)),
+            aligner: job.align_close.then(|| Aligner::new(cal, src)),
             front: decode(&front, &info, job.first, job.limit),
             back: decode(&back, &info, job.first, job.limit),
             done: 0,
@@ -316,7 +323,7 @@ impl<'a> Stitcher<'a> {
         }
         let (Ok(f), Ok(b)) = (self.front.recv(), self.back.recv()) else { return Ok(None) };
         let (f, b) = (f?, b?);
-        let moving = self.job.track.is_some() || self.job.keys.len() > 1;
+        let moving = self.aligner.is_some() || self.job.track.is_some() || self.job.keys.len() > 1;
         if moving || self.maps.is_none() {
             let mut view = self.job.view;
             if let Some(aim) = aim_at(&self.job.keys, self.job.first + self.done) {
@@ -326,6 +333,12 @@ impl<'a> Stitcher<'a> {
             if let Some(track) = &self.job.track {
                 let time = (self.job.first + self.done) as f64 * self.seconds_per_frame;
                 view.rotation = track.rotation(time).mul(&view.rotation);
+                if self.job.readout > 0. {
+                    view.rows = track.rows(time, self.job.readout);
+                }
+            }
+            if let Some(aligner) = &mut self.aligner {
+                view.parallax = aligner.update(&f[0], &b[0]);
             }
             let src = (self.info.width, self.info.height);
             let (out, planes) = (plane_sizes(self.job.size), plane_sizes(src));

@@ -44,8 +44,7 @@ This is meant for home networks, not for the open internet.
 
 ## Not there yet
 
-- Photos, spatial audio, rolling shutter correction, and alignment of objects
-  close to the seam
+- Photos and spatial audio
 
 ## Build it yourself
 

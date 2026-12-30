@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Export on the graphics card: decodes, stitches and encodes in the browser. The
 // server only puts the finished packets into an MP4 download.
-import { Matcher, View, follow, fromView, lensTurns } from './view.js';
+import { Aligner, Matcher, View, follow, fromView, lensTurns } from './view.js';
 
 /** Codec names with the smallest level that allows the picture size. */
 function codecName(h265, width, height) {
@@ -195,7 +195,7 @@ export class GpuExport {
     const { width, height, h265 } = options;
     const view = new View(new OffscreenCanvas(width, height));
     const readers = files.map((f, i) => new Reader(f, indexes[i], s.first));
-    const matcher = s.match_exposure ? new Matcher() : null;
+    const matcher = s.match_exposure ? new Matcher() : null, aligner = s.align_close ? new Aligner() : null;
     // Whole frame durations, as the camera stores them.
     const { scale, packets } = indexes[0], duration = packets[0][3];
     const total = Math.min(s.frames, ...[info.frames, ...indexes.map(i => i.packets.length)].map(n => n - s.first));
@@ -238,12 +238,13 @@ export class GpuExport {
         const frames = await Promise.all(readers.map(r => r.frame()));
         if (frames.includes(null)) { frames.forEach(f => f?.close()); break; }
         frames.forEach((f, i) => { view.upload(i, f); f.close(); });
-        const light = matcher?.update(view.measure(info.lenses, s.back_adjust));
+        const light = matcher?.update(view.measure('ring', info.lenses, s.back_adjust));
+        const depth = aligner?.update(view.measure('band', info.lenses, s.back_adjust));
         const frame = s.first + n;
         const aim = s.keys.length ? follow(s.keys, frame) : { ...s, fov: s.flat_fov };
         const wanted = fromView(aim.yaw, aim.pitch, aim.roll);
         view.draw(info.lenses, lensTurns(info.lenses, poses, [frame, frame], wanted, s.back_adjust), {
-          fov: s.flat_fov ? aim.fov : 0, feather: s.feather, light, fine: true,
+          fov: s.flat_fov ? aim.fov : 0, feather: s.feather, light, depth, fine: true,
         });
         const picture = new VideoFrame(view.canvas, {
           timestamp: Math.round(n * seconds * 1e6), duration: Math.round(seconds * 1e6),

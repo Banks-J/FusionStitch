@@ -22,6 +22,7 @@ use fusionstitch_core::{
     mp4,
     mux::{AudioSetup, PacketMuxer, VideoSetup},
     stitch::View,
+    stitch::ROWS,
     video::{self, Codec, Encoding, Input, Job, Output},
 };
 use futures_util::{stream, StreamExt};
@@ -175,6 +176,8 @@ pub struct Steady {
     smoothness: f64,
     horizon: f64,
     sync_ms: f64,
+    /// Time the sensor takes to read a frame; 0 turns the correction off.
+    readout_ms: f64,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -198,6 +201,7 @@ pub struct Look {
     back_adjust: [f64; 3],
     feather: f64,
     match_exposure: bool,
+    align_close: bool,
     /// Directions at certain frames; replace the fixed one.
     keys: Vec<Key>,
     /// First frame and number of frames to export.
@@ -211,6 +215,10 @@ fn limit(value: f64, low: f64, high: f64) -> f64 {
     } else {
         value.clamp(low, high)
     }
+}
+
+fn readout(steady: &Steady) -> f64 {
+    limit(steady.readout_ms, 0., 100.) / 1000.
 }
 
 fn make_track(clip: &Clip, steady: &Steady) -> Option<Track> {
@@ -259,9 +267,12 @@ fn make_job(clip: &Clip, look: &Look, width: usize) -> (Job, Calibration) {
                 limit(look.roll, -180., 180.),
             ),
             feather_deg: limit(look.feather, 0.5, 16.),
+            ..Default::default()
         },
         size: (width, height / 2 * 2),
         match_exposure: look.match_exposure,
+        align_close: look.align_close,
+        readout: look.steady.as_ref().map_or(0., readout),
         track: look.steady.as_ref().and_then(|s| make_track(clip, s)),
         first,
         limit: Some(look.frames.clamp(1, clip.frames.saturating_sub(first).max(1))),
@@ -288,10 +299,12 @@ pub async fn track(
     heavy(move || {
         let track = make_track(&clip, &steady).ok_or_else(|| bad("no motion data"))?;
         let step = video::frame_seconds(&clip.fps).map_err(bad)?;
-        let mut out = Vec::with_capacity(clip.frames as usize * 72);
+        let readout = readout(&steady);
+        let mut out = Vec::with_capacity(clip.frames as usize * 4 * (18 + 9 * ROWS));
         for i in 0..clip.frames {
             let (camera, view) = track.pose(i as f64 * step);
-            for value in camera.0.iter().chain(&view.0).flatten() {
+            let rows = track.rows(i as f64 * step, readout);
+            for value in [camera, view].iter().chain(&rows).flat_map(|m| m.0.iter().flatten()) {
                 out.extend((*value as f32).to_le_bytes());
             }
         }

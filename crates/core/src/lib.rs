@@ -11,6 +11,7 @@ pub mod lens;
 pub mod motion;
 pub mod mp4;
 pub mod mux;
+pub mod parallax;
 pub mod seam;
 pub mod spherical;
 pub mod stitch;

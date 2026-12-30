@@ -12,7 +12,10 @@ precision highp float;
 precision highp int;
 in vec2 at;
 uniform sampler2D images[2];
-uniform mat3 turn[2];
+uniform mat3 turn[2], rows[10];  // rows: like turn, at 5 moments of the readout
+uniform bool rolling;
+uniform vec4 depth[90];  // shift of close objects around the seam, see parallax.rs
+uniform bool close;
 uniform vec4 poly[2];
 uniform vec2 center[2], size[2];
 const float PI = 3.14159265358979;
@@ -24,6 +27,33 @@ vec3 project(int i, vec3 d) {
   float r = a * (poly[i].x + a * (poly[i].y + a * (poly[i].z + a * poly[i].w)));
   vec2 p = side > 1e-6 ? d.xy / side * r : vec2(0.0);
   return vec3(center[i] + vec2(p.x, -p.y) * size[i], a);
+}
+
+// The same for a direction in the picture, allowing for movement during the
+// readout. See StitchMap::new in stitch.rs.
+vec3 find(int i, vec3 d) {
+  vec3 hit = project(i, turn[i] * d);
+  if (rolling) for (int n = 0; n < 2; n++) {
+    float row = clamp(hit.y, 0.0, 1.0) * 4.0;
+    int k = min(int(row), 3);
+    hit = project(i, mix(rows[i * 5 + k] * d, rows[i * 5 + k + 1] * d, row - float(k)));
+  }
+  return hit;
+}
+
+// Half the shift between the lenses for a direction from the front lens.
+float parallax(vec3 d) {
+  float off = degrees(atan(d.z, length(d.xy)));
+  float fade = 1.0 - smoothstep(0.0, 1.0, (abs(off) - 5.0) / 25.0);
+  float place = fract(atan(d.y, d.x) / (2.0 * PI)) * 360.0;
+  int i = int(place) % 360, j = (i + 1) % 360;
+  return fade * 0.5 * mix(depth[i / 4][i % 4], depth[j / 4][j % 4], fract(place));
+}
+
+// Moves a direction towards the front by an angle.
+vec3 forward(vec3 d, float by) {
+  float side = length(d.xy), off = atan(d.z, side) + by;
+  return vec3(d.xy / max(side, 1e-6) * cos(off), sin(off));
 }`;
 
 const FRAGMENT = `${COMMON}
@@ -66,7 +96,10 @@ vec3 adjust(vec3 c, float gain) {
 
 void main() {
   vec3 dir = direction(), body = turn[0] * dir;
-  vec3 f = project(0, body), b = project(1, turn[1] * dir);
+  float shift = close ? parallax(body) : 0.0;
+  bool move = shift != 0.0;
+  vec3 f = find(0, move ? forward(body, -shift) * turn[0] : dir);
+  vec3 b = find(1, move ? forward(body, shift) * turn[0] : dir);
   float apart = b.z - f.z, share = smoothstep(0.0, 1.0, apart / (2.0 * feather) + 0.5);
   float reach = 1.0 - smoothstep(0.0, 1.0, abs(apart) / 2.0 / radians(40.0));
   float place = fract(atan(body.y, body.x) / (2.0 * PI)) * 32.0;
@@ -97,6 +130,94 @@ void main() {
   vec3 dir = vec3(cos(off) * cos(a), cos(off) * sin(a), sin(off));
   color = vec4(bright(0, project(0, turn[0] * dir).xy), bright(1, project(1, turn[1] * dir).xy), 0.0, 1.0);
 }`;
+
+// The surroundings of the seam for finding close objects, see parallax.rs.
+const BAND = [360, 49];
+const BAND_FRAGMENT = `${COMMON}
+out vec4 color;
+void main() {
+  vec2 cell = floor(gl_FragCoord.xy), sum = vec2(0.0);
+  for (int j = 0; j < 3; j++) for (int i = 0; i < 4; i++) {
+    float off = radians((cell.y - 24.0 + float(j) - 1.0) * 0.25);
+    float a = radians(cell.x + (float(i) + 0.5) / 4.0 - 0.5);
+    vec3 dir = vec3(cos(off) * cos(a), cos(off) * sin(a), sin(off));
+    sum.x += dot(textureLod(images[0], project(0, turn[0] * dir).xy, 0.0).rgb, LUMA);
+    sum.y += dot(textureLod(images[1], project(1, turn[1] * dir).xy, 0.0).rgb, LUMA);
+  }
+  color = vec4(sum / 12.0, 0.0, 1.0);
+}`;
+
+/** Finds the shift of close objects around the seam. Mirrors parallax.rs. */
+export class Aligner {
+  constructor() { this.reset(); }
+
+  reset() { this.matches = this.shown = null; }
+
+  update(pixels) {
+    const P = 360, S = 41, LEAST = -8, fresh = new Float32Array(S * P), columns = new Float64Array(5 * P);
+    const front = new Float64Array(49 * P), back = new Float64Array(49 * P);
+    for (let n = 0; n < 49 * P; n++) { front[n] = pixels[4 * n]; back[n] = pixels[4 * n + 1]; }
+    for (let s = 0; s < S; s++) {
+      const shift = s + LEAST, less = Math.floor(shift / 2), f = 16 - less, b = 16 + shift - less;
+      columns.fill(0);
+      for (let r = 0; r < 17; r++) for (let i = 0; i < P; i++) {
+        const p = front[(f + r) * P + i], q = back[(b + r) * P + i], c = 5 * i;
+        columns[c] += p; columns[c + 1] += q; columns[c + 2] += p * p; columns[c + 3] += q * q; columns[c + 4] += p * q;
+      }
+      for (let i = 0; i < P; i++) {
+        let p = 0, q = 0, pp = 0, qq = 0, pq = 0;
+        for (let k = -3; k <= 3; k++) {
+          const c = 5 * ((i + P + k) % P);
+          p += columns[c]; q += columns[c + 1]; pp += columns[c + 2]; qq += columns[c + 3]; pq += columns[c + 4];
+        }
+        p /= 119; q /= 119;
+        const spread = (Math.max(0, pp / 119 - p * p) + 6) * (Math.max(0, qq / 119 - q * q) + 6);
+        fresh[s * P + i] = Math.max(0, (pq / 119 - p * q) / Math.sqrt(spread) - 0.35);
+      }
+    }
+    const matches = this.matches ??= fresh.slice();
+    for (let n = 0; n < S * P; n++) matches[n] += 0.15 * (fresh[n] - matches[n]);
+    const steps = this.path(this.matches, P, S, LEAST);
+    const weights = Array.from({ length: 9 }, (_, k) => Math.exp(-((k - 4) ** 2) / 4.5));
+    const unit = radians(0.25) / weights.reduce((a, b) => a + b), old = this.shown;
+    this.shown = new Float32Array(P).map((_, i) => {
+      const v = weights.reduce((sum, w, k) => sum + w * steps[(i + P + k - 4) % P], 0) * unit;
+      return old ? old[i] + 0.3 * (v - old[i]) : v;
+    });
+    return this.shown;
+  }
+
+  /** The shifts that match best without jumping between neighbours. */
+  path(matches, P, S, LEAST) {
+    const costs = new Float64Array(S * P), best = new Float64Array(S), came = new Uint8Array(S);
+    for (let n = 0; n < S * P; n++) costs[n] = 0.1 * Math.min(Math.abs(Math.floor(n / P) + LEAST), 4) / 4 - matches[n];
+    const from = new Uint8Array(3 * P * S), out = new Float32Array(P);
+    let total = Float64Array.from({ length: S }, (_, s) => costs[s * P]), next = new Float64Array(S);
+    for (let place = 1; place < 3 * P; place++) {
+      // Cheapest way to each shift: from the best one overall, or step by step
+      // from its neighbours. The same as trying all pairs, but faster.
+      let low = 0;
+      for (let s = 1; s < S; s++) if (total[s] < total[low]) low = s;
+      const most = total[low] + 0.48;
+      for (let s = 0; s < S; s++) { best[s] = total[s]; came[s] = s; }
+      for (let s = 1; s < S; s++) if (best[s - 1] + 0.06 < best[s]) { best[s] = best[s - 1] + 0.06; came[s] = came[s - 1]; }
+      for (let s = S - 2; s >= 0; s--) if (best[s + 1] + 0.06 < best[s]) { best[s] = best[s + 1] + 0.06; came[s] = came[s + 1]; }
+      const i = place % P;
+      for (let s = 0; s < S; s++) {
+        const far = most < best[s];
+        next[s] = (far ? most : best[s]) + costs[s * P + i];
+        from[place * S + s] = far ? low : came[s];
+      }
+      [total, next] = [next, total];
+    }
+    let s = total.indexOf(Math.min(...total));
+    for (let place = 3 * P - 1; place >= 0; place--) {
+      if (place >= P && place < 2 * P) out[place - P] = s + LEAST;
+      s = from[place * S + s];
+    }
+    return out;
+  }
+}
 
 /** Follows the brightness difference between the lenses. Mirrors exposure.rs. */
 export class Matcher {
@@ -152,7 +273,8 @@ export class View {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     this.main = this.program(FRAGMENT);
-    this.ring = this.program(RING_FRAGMENT);
+    this.ring = this.surroundings(RING_FRAGMENT, RING);
+    this.band = this.surroundings(BAND_FRAGMENT, BAND);
     this.textures = [0, 1].map(i => {
       const texture = gl.createTexture();
       gl.activeTexture(gl.TEXTURE0 + i);
@@ -163,14 +285,18 @@ export class View {
       }
       return texture;
     });
+  }
+
+  /** A small picture of the area around the seam, for measuring. */
+  surroundings(fragment, size) {
+    const gl = this.gl, target = gl.createFramebuffer(), texture = gl.createTexture();
     gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, ...RING);
-    this.target = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.target);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, ...size);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.pixels = new Uint8Array(4 * RING[0] * RING[1]);
+    return { ...this.program(fragment), target, size, pixels: new Uint8Array(4 * size[0] * size[1]) };
   }
 
   program(fragment) {
@@ -208,19 +334,22 @@ export class View {
       gl.uniform2fv(at(`center[${i}]`), lens.center);
       gl.uniform2fv(at(`size[${i}]`), lens.scale);
     });
+    gl.uniform1i(at('rolling'), turns.rows ? 1 : 0);
+    if (turns.rows) gl.uniformMatrix3fv(at('rows[0]'), true, turns.rows.flat(3));
   }
 
-  /** Compares both lenses around the seam. `backAdjust` is the seam correction. */
-  measure(lenses, backAdjust) {
-    const gl = this.gl;
+  /** Reads `ring` (for the brightness) or `band` (for close objects). `backAdjust`
+   * is the seam correction. */
+  measure(what, lenses, backAdjust) {
+    const { gl } = this, { target, size, pixels } = this[what];
     const turns = [lenses[0].rotation, multiply(lenses[1].rotation, transpose(fromView(...backAdjust)))];
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.target);
-    gl.viewport(0, 0, ...RING);
-    this.use(this.ring, lenses, turns);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.viewport(0, 0, ...size);
+    this.use(this[what], lenses, turns);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    gl.readPixels(0, 0, ...RING, gl.RGBA, gl.UNSIGNED_BYTE, this.pixels);
+    gl.readPixels(0, 0, ...size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    return this.pixels;
+    return pixels;
   }
 
   /** Fits the drawing area to the space the page gives the canvas. */
@@ -231,7 +360,7 @@ export class View {
   }
 
   /** `turns`: rotation from the picture to each lens. `fov` 0 shows the whole sphere. */
-  draw(lenses, turns, { fov, feather, aspect, light, fine }) {
+  draw(lenses, turns, { fov, feather, aspect, light, depth, fine }) {
     const { gl, canvas: { width: w, height: h } } = this;
     const shape = aspect || w / h;
     const [pw, ph] = w / h > shape ? [Math.round(h * shape), h] : [w, Math.round(w / shape)];
@@ -247,6 +376,8 @@ export class View {
     gl.uniform1f(at('overall'), light ? light.overall : 0);
     gl.uniform1fv(at('local[0]'), light ? light.local : new Float32Array(32));
     gl.uniform1i(at('fine'), fine ? 1 : 0);
+    gl.uniform1i(at('close'), depth ? 1 : 0);
+    if (depth) gl.uniform4fv(at('depth[0]'), depth);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 }
@@ -264,16 +395,25 @@ export function follow(keys, frame) {
 
 const rows = (list, at) => [0, 3, 6].map(i => [...list.subarray(at + i, at + i + 3)]);
 
+/** Numbers per frame in `poses`: camera and steadied orientation, and the movement
+ * at 5 moments of the readout. */
+const POSE = 9 * 7;
+
 /** Rotation from the picture to each lens. `frames`: frame number shown by each
- * lens; `poses`: camera and steadied orientations, or null. */
+ * lens; `poses`: orientations from the server, or null. */
 export function lensTurns(lenses, poses, frames, wanted, backAdjust) {
-  const steadied = poses && rows(poses, frames[0] * 18 + 9);
-  return lenses.map((lens, i) => {
-    let turn = wanted;
-    if (steadied) turn = multiply(transpose(rows(poses, frames[i] * 18)), multiply(steadied, wanted));
-    if (i === 1) turn = multiply(transpose(fromView(...backAdjust)), turn);
-    return multiply(lens.rotation, turn);
+  const steadied = poses && rows(poses, frames[0] * POSE + 9);
+  const moments = [];
+  const turns = lenses.map((lens, i) => {
+    const mount = i === 1 ? multiply(lens.rotation, transpose(fromView(...backAdjust))) : lens.rotation;
+    if (!steadied) return multiply(mount, wanted);
+    const start = frames[i] * POSE;
+    const turn = multiply(transpose(rows(poses, start)), multiply(steadied, wanted));
+    for (let k = 0; k < 5; k++) moments.push(multiply(mount, multiply(rows(poses, start + 18 + 9 * k), turn)));
+    return multiply(mount, turn);
   });
+  if (steadied) turns.rows = moments;
+  return turns;
 }
 
 /** One lens: plays its chapters in a row with a single video element. */

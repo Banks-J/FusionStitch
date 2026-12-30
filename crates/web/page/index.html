@@ -106,6 +106,8 @@
           <input type="range" id="horizon" min="0" max="100"><output></output></label>
         <label class="slider">Timing
           <input type="range" id="sync" min="-100" max="100" value="0"><output></output></label>
+        <label class="row" title="Reduces wobble in shaky footage. The camera records each picture from top to bottom, not all at once.">Rolling shutter
+          <input type="range" id="readout" min="0" max="50" value="30"><output></output></label>
         <label class="check"><input type="checkbox" id="fixed"> Keep the starting direction</label>
       </details>
     </fieldset>
@@ -127,6 +129,7 @@
       </details>
       <label class="check"><input type="checkbox" id="exposure" checked> Match brightness of both
       lenses</label>
+      <label class="check"><input type="checkbox" id="close" checked> Align close objects</label>
     </fieldset>
 
     <fieldset>

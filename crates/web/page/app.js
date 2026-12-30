@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { GpuExport, canExport, joinChapters } from './export.js';
-import { Matcher, Pair, View, follow, fromView, lensTurns, multiply } from './view.js';
+import { Aligner, Matcher, Pair, View, follow, fromView, lensTurns, multiply } from './view.js';
 
 const $ = id => document.getElementById(id);
 const STYLES = { natural: [0.3, 50], steady: [1, 100], glide: [4, 100] };
@@ -20,8 +20,8 @@ let cut = [0, 1];              // first frame, and the one after the last
 let keys = [];                 // directions at certain frames, in order
 let shownKey = null;           // frame whose direction the sliders show
 let running = null;            // export on the graphics card
-const matcher = new Matcher();
-let matchedAt = null, light = null;
+const matcher = new Matcher(), aligner = new Aligner();
+let matchedAt = null, light = null, depth = null;
 
 function problem(text) {
   $('problem-text').textContent = text || '';
@@ -239,7 +239,7 @@ function requestOpen() {
 
 function closeClip() {
   pair?.close();
-  pair = info = poses = measured = light = matchedAt = shownKey = null;
+  pair = info = poses = measured = light = depth = matchedAt = shownKey = null;
   keys = [];
   $('save').hidden = $('load').hidden = true;
   seamTouched = false;
@@ -299,19 +299,19 @@ const style = () => document.querySelector('[name=style]:checked').value;
 
 const steady = () => style() === 'off' || !info?.has_motion ? null : {
   fixed_heading: $('fixed').checked, smoothness: num('smoothness'),
-  horizon: num('horizon') / 100, sync_ms: num('sync'),
+  horizon: num('horizon') / 100, sync_ms: num('sync'), readout_ms: num('readout'),
 };
 
 const settings = () => ({
   flat_fov: mode() === 'flat' ? num('fov') : null,
   yaw: num('yaw'), pitch: num('pitch'), roll: num('roll'),
-  steady: steady(), feather: num('feather'), match_exposure: $('exposure').checked,
+  steady: steady(), feather: num('feather'), match_exposure: $('exposure').checked, align_close: $('close').checked,
   back_adjust: ['seam-yaw', 'seam-pitch', 'seam-roll'].map(num),
   keys, first: cut[0], frames: cut[1] - cut[0],
 });
 
 const UNITS = {
-  smoothness: v => `${v.toFixed(1)} s`, horizon: v => `${v}%`, sync: v => `${v} ms`,
+  smoothness: v => `${v.toFixed(1)} s`, horizon: v => `${v}%`, sync: v => `${v} ms`, readout: v => (v ? `${v} ms` : 'off'),
   'seam-yaw': v => `${v.toFixed(2)}°`, 'seam-pitch': v => `${v.toFixed(2)}°`, 'seam-roll': v => `${v.toFixed(2)}°`,
 };
 
@@ -410,18 +410,22 @@ function draw() {
   // small timing differences between the two videos don't show.
   const frames = [currentFrame(), frameAt(pair.times[1])];
   const turns = lensTurns(info.lenses, poses, frames, wanted, s.back_adjust);
-  if (!s.match_exposure) light = matchedAt = null;
-  else if (matchedAt?.join() !== frames.join() && Math.abs(frames[0] - frames[1]) < 3) {
+  if (matchedAt?.join() !== frames.join() && Math.abs(frames[0] - frames[1]) < 3) {
     // Only compare pictures that belong together: after a jump, one lens shows
     // its new frame before the other. Then start afresh instead of drifting.
-    if (!matchedAt || Math.abs(frames[0] - matchedAt[0]) > 8 || !pair.playing) matcher.reset();
-    light = matcher.update(view.measure(info.lenses, s.back_adjust));
+    if (!matchedAt || Math.abs(frames[0] - matchedAt[0]) > 8 || !pair.playing) {
+      matcher.reset();
+      aligner.reset();
+    }
+    if (s.match_exposure) light = matcher.update(view.measure('ring', info.lenses, s.back_adjust));
+    if (s.align_close) depth = aligner.update(view.measure('band', info.lenses, s.back_adjust));
     matchedAt = frames;
   }
   const flat = mode() === 'flat';
   view.fit();
   view.draw(info.lenses, turns, {
-    fov: flat ? s.flat_fov : map ? 0 : look.fov, feather: s.feather, aspect: flat ? 16 / 9 : map ? 2 : 0, light,
+    fov: flat ? s.flat_fov : map ? 0 : look.fov, feather: s.feather, aspect: flat ? 16 / 9 : map ? 2 : 0,
+    light: s.match_exposure && light, depth: s.align_close && depth,
   });
 }
 
@@ -559,9 +563,9 @@ function goTo(key) {
 
 // --- Settings file ---------------------------------------------------------------------
 
-const SLIDERS = ['yaw', 'pitch', 'roll', 'fov', 'smoothness', 'horizon', 'sync', 'feather'];
+const SLIDERS = ['yaw', 'pitch', 'roll', 'fov', 'smoothness', 'horizon', 'sync', 'readout', 'feather'];
 const SEAM = ['seam-yaw', 'seam-pitch', 'seam-roll'];
-const CHECKS = ['fixed', 'exposure'];
+const CHECKS = ['fixed', 'exposure', 'close'];
 const CHOICES = ['quality', 'format', 'method'];
 
 function saveSettings() {
@@ -763,12 +767,13 @@ document.querySelectorAll('.slider input').forEach(input => {
     if (AIM.includes(input.id)) aimed();
     if (input.id.startsWith('seam-')) { seamTouched = true; showSeam(); }
     changed();
-    if (['smoothness', 'horizon', 'sync'].includes(input.id)) loadPoses();
+    if (['smoothness', 'horizon', 'sync', 'readout'].includes(input.id)) loadPoses();
   };
   showValue(input);
 });
 $('fixed').onchange = () => { changed(); loadPoses(); };
-$('map').onchange = $('exposure').onchange = changed;
+$('map').onchange = changed;
+for (const id of ['exposure', 'close']) $(id).onchange = () => { matchedAt = null; changed(); };
 
 let drag = null;
 const wrap = a => ((a + 540) % 360) - 180;

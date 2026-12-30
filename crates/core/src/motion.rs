@@ -5,7 +5,9 @@
 use crate::{
     geom::{Mat3, Vec3},
     gpmf::{self, Item},
-    mp4, Error, Result,
+    mp4,
+    stitch::ROWS,
+    Error, Result,
 };
 use std::io::{Read, Seek, SeekFrom};
 
@@ -291,6 +293,17 @@ impl Track {
             Mat3::looking(blend(2), blend(1))
         };
         (mix(&self.camera), mix(&self.view))
+    }
+
+    /// Movement while the frame at `time` is read out, for [`View::rows`].
+    ///
+    /// [`View::rows`]: crate::stitch::View::rows
+    pub fn rows(&self, time: f64, readout: f64) -> [Mat3; ROWS] {
+        let middle = self.pose(time).0;
+        std::array::from_fn(|i| {
+            let part = i as f64 / (ROWS - 1) as f64 - 0.5;
+            self.pose(time + part * readout).0.transpose().mul(&middle)
+        })
     }
 
     /// Rotation from the steadied view to the front lens at a time in the video.

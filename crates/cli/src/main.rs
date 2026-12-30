@@ -114,6 +114,9 @@ struct StitchArgs {
     /// Shift the motion data if it is out of step with the picture, in ms
     #[arg(long, default_value_t = 0., allow_negative_numbers = true, requires = "stabilize")]
     sync_ms: f64,
+    /// Time the sensor takes to read a frame, in ms; 0 turns the correction off
+    #[arg(long, default_value_t = 30., requires = "stabilize")]
+    readout_ms: f64,
     /// Width of the blend between the lenses, in degrees
     #[arg(long, default_value_t = 5.)]
     feather: f64,
@@ -124,6 +127,9 @@ struct StitchArgs {
     /// Keep the brightness of each lens as recorded
     #[arg(long)]
     no_exposure_match: bool,
+    /// Don't align close objects at the seam
+    #[arg(long)]
+    no_close_align: bool,
     #[arg(long, value_enum, default_value = "h264")]
     codec: Codec,
     /// Quality; lower is better and larger
@@ -221,8 +227,14 @@ fn stitch(a: StitchArgs) -> Result<(), Box<dyn Error>> {
             Style::Glide => (4., 100),
         };
         let smoothness = a.smoothness.unwrap_or(smoothness);
-        if !(0.0..=60.0).contains(&smoothness) || !(-1000.0..=1000.0).contains(&a.sync_ms) {
-            return Err("--smoothness must be 0 to 60 and --sync-ms -1000 to 1000".into());
+        if !(0.0..=60.0).contains(&smoothness)
+            || !(-1000.0..=1000.0).contains(&a.sync_ms)
+            || !(0.0..=100.0).contains(&a.readout_ms)
+        {
+            return Err(
+                "--smoothness must be 0 to 60, --sync-ms -1000 to 1000, --readout-ms 0 to 100"
+                    .into(),
+            );
         }
         let motion = Motion::read(&mut File::open(&a.front)?)?;
         let options = Stabilization {
@@ -245,10 +257,13 @@ fn stitch(a: StitchArgs) -> Result<(), Box<dyn Error>> {
             projection,
             rotation: Mat3::from_view(a.yaw, a.pitch, a.roll),
             feather_deg: a.feather,
+            ..Default::default()
         },
         size: (width, height),
         match_exposure: !a.no_exposure_match,
+        align_close: !a.no_close_align,
         track,
+        readout: a.readout_ms / 1000.,
         keys: Vec::new(),
         first: 0,
         limit: a.frames,

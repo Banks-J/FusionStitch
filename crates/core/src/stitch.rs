@@ -6,6 +6,7 @@ use crate::{
     calib::Calibration,
     geom::{Mat3, Projection, Vec3},
     lens::{Hit, Lens},
+    parallax::Parallax,
 };
 use rayon::prelude::*;
 
@@ -30,11 +31,25 @@ pub struct View {
     pub rotation: Mat3,
     /// Width of the blend between the lenses, in degrees.
     pub feather_deg: f64,
+    /// Movement while the picture is read out: rotation from the middle of the
+    /// frame to evenly spaced rows, from the top to the bottom.
+    pub rows: [Mat3; ROWS],
+    /// Alignment of close objects at the seam.
+    pub parallax: Parallax,
 }
+
+/// Number of rows with a known orientation; those in between are interpolated.
+pub const ROWS: usize = 5;
 
 impl Default for View {
     fn default() -> Self {
-        Self { projection: Projection::Equirectangular, rotation: Mat3::IDENTITY, feather_deg: 5. }
+        Self {
+            projection: Projection::Equirectangular,
+            rotation: Mat3::IDENTITY,
+            feather_deg: 5.,
+            rows: [Mat3::IDENTITY; ROWS],
+            parallax: Parallax::NONE,
+        }
     }
 }
 
@@ -134,6 +149,23 @@ impl StitchMap {
         let back = Lens::back(cal, src.0, src.1);
         let k = [src_plane.0 as f64 / src.0 as f64, src_plane.1 as f64 / src.1 as f64];
         let to_plane = |h: Hit| [(h.x * k[0] - 0.5) as f32, (h.y * k[1] - 0.5) as f32];
+        // Where a direction lands decides when it was recorded, and that decides
+        // where it lands. Two rounds are plenty for such small movements.
+        let still = view.rows.iter().all(|r| *r == Mat3::IDENTITY);
+        let project = |lens: &Lens, dir: Vec3| {
+            let mut hit = lens.project(dir);
+            if !still {
+                for _ in 0..2 {
+                    let at = (hit.y / src.1 as f64).clamp(0., 1.) * (ROWS - 1) as f64;
+                    let i = (at as usize).min(ROWS - 2);
+                    let (a, b) = (view.rows[i].apply(dir), view.rows[i + 1].apply(dir));
+                    let t = at - i as f64;
+                    hit = lens.project(std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t));
+                }
+            }
+            hit
+        };
+        let level = view.parallax == Parallax::NONE;
         let step = (plane.0 / GRID_COLUMNS).clamp(1, 8);
         let nodes_x = plane.0.div_ceil(step) + 1;
         let mut map = Self {
@@ -148,7 +180,8 @@ impl StitchMap {
         nodes.par_chunks_mut(nodes_x).enumerate().for_each(|(j, row)| {
             for (i, node) in row.iter_mut().enumerate() {
                 let dir = map.direction(i * step, j * step);
-                let (f, b) = (front.project(dir), back.project(dir));
+                let (to_front, to_back) = if level { (dir, dir) } else { view.parallax.apply(dir) };
+                let (f, b) = (project(&front, to_front), project(&back, to_back));
                 let ([fx, fy], [bx, by]) = (to_plane(f), to_plane(b));
                 *node = [fx, fy, bx, by, (b.angle_deg - f.angle_deg) as f32, sector(dir)];
             }
