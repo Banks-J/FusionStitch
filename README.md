@@ -3,8 +3,8 @@
 A free, open source replacement for GoPro Fusion Studio: it turns the front and
 back recordings of a GoPro Fusion into 360° or ordinary flat video.
 
-> **Early development.** There is no usable release yet. The stitching engine
-> works on synthetic test images; reading and writing video comes next.
+> **Early development.** There is no release yet. Stitching works from the command
+> line; the web interface and stabilisation come next.
 
 ## Planned
 
@@ -19,8 +19,16 @@ back recordings of a GoPro Fusion into 360° or ordinary flat video.
 | Command | What it does |
 | --- | --- |
 | `fusionstitch scan FOLDER` | Lists clips and checks that both lenses are there |
+| `fusionstitch stitch FRONT BACK -o OUT.mp4` | Makes a 360 video |
+| `fusionstitch stitch FRONT BACK -o OUT.mp4 --flat 100 --yaw 180` | Makes a flat video, here facing backwards |
 | `fusionstitch calibration FILE` | Shows the lens calibration in an original recording |
 | `fusionstitch tag360 FILE` | Marks an equirectangular MP4 as 360 video (changes the file) |
+
+Stitching needs FFmpeg, which the container image includes. `fusionstitch stitch
+--help` lists all options.
+
+Some cutting tools remove the lens calibration from recordings. For those clips,
+add `--calibration ORIGINAL.MP4` with any uncut recording from the same camera.
 
 ## Container image
 

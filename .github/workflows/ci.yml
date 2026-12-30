@@ -16,7 +16,8 @@ jobs:
         run: rustup update stable --no-self-update && rustup component add clippy rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - run: cargo test --locked -- --include-ignored
   image:
     runs-on: ubuntu-latest
     steps:

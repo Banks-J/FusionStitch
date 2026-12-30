@@ -30,7 +30,9 @@ impl Lens {
 
     pub fn back(cal: &Calibration, w: usize, h: usize) -> Self {
         let [x, y, z] = cal.angles_deg;
-        let lens_to_body = Mat3::rot_x(x).mul(&Mat3::rot_y(y)).mul(&Mat3::rot_z(z));
+        let [yaw, pitch, roll] = cal.back_adjust_deg;
+        let factory = Mat3::rot_x(x).mul(&Mat3::rot_y(y)).mul(&Mat3::rot_z(z));
+        let lens_to_body = Mat3::from_view(yaw, pitch, roll).mul(&factory);
         Self::new(cal, &cal.back, lens_to_body.transpose(), w, h)
     }
 

@@ -41,11 +41,13 @@ impl Clip {
     }
 }
 
-/// Splits a video file name into side, chapter and clip number.
+/// Splits a video file name into side, chapter and clip number. Text added by
+/// cutting tools is allowed, as in `GPFR0123-00.01.05.MP4`.
 pub fn parse_name(name: &str) -> Option<(Side, u32, u32)> {
     let name = name.to_ascii_uppercase();
     let stem = name.strip_suffix(".MP4")?;
-    if stem.len() != 8 || !stem.is_ascii() {
+    let (stem, extra) = stem.split_at_checked(8)?;
+    if !stem.is_ascii() || extra.starts_with(|c: char| c.is_alphanumeric()) {
         return None;
     }
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok())?;
@@ -111,7 +113,15 @@ mod tests {
     fn names() {
         assert_eq!(parse_name("GPFR0123.MP4"), Some((Side::Front, 0, 123)));
         assert_eq!(parse_name("gb020123.mp4"), Some((Side::Back, 2, 123)));
-        for bad in ["GPFR0123.LRV", "GOPR0123.MP4", "GPFR12.MP4", "GF+10123.MP4", "GPFR0é3.MP4"] {
+        assert_eq!(parse_name("GPFR0123-00.01.05.MP4"), Some((Side::Front, 0, 123)));
+        for bad in [
+            "GPFR01234.MP4",
+            "GPFR0123.LRV",
+            "GOPR0123.MP4",
+            "GPFR12.MP4",
+            "GF+10123.MP4",
+            "GPFR0é3.MP4",
+        ] {
             assert_eq!(parse_name(bad), None, "{bad}");
         }
     }

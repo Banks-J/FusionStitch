@@ -23,6 +23,8 @@ pub struct Calibration {
     pub back: LensCalibration,
     /// Back lens orientation relative to the front lens, in degrees.
     pub angles_deg: [f64; 3],
+    /// Extra yaw, pitch and roll for the back lens, to fine-tune the seam.
+    pub back_adjust_deg: [f64; 3],
     /// Back lens position relative to the front lens, in millimetres (not used yet).
     pub shift_mm: [f64; 3],
     /// Sensor area the lens model refers to.
@@ -75,6 +77,7 @@ impl Calibration {
             front: lens("Front Lens")?,
             back: lens("Back Lens")?,
             angles_deg: [one(geo, b"ANGX")?, one(geo, b"ANGY")?, one(geo, b"ANGZ")?],
+            back_adjust_deg: [0.; 3],
             shift_mm: [one(geo, b"SHFX")?, one(geo, b"SHFY")?, one(geo, b"SHFZ")?],
             capture,
             widths: geo

@@ -13,6 +13,9 @@ its public Fusion sample, plus the notes in the independent
 | `*.LRV` | `*.LRV` | Small preview copy, 736×720 |
 | | `*.WAV` | Four-channel audio |
 
+Front and back timecode counters can differ even when the recordings are in
+sync, so they are not used on their own.
+
 ## Lens calibration
 
 Stored in the MP4 at `moov/udta/GPMF`, separate from the motion data track.

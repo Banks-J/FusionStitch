@@ -3,12 +3,14 @@
 
 pub mod calib;
 pub mod clips;
+pub mod exposure;
 pub mod geom;
 pub mod gpmf;
 pub mod lens;
 pub mod mp4;
 pub mod spherical;
 pub mod stitch;
+pub mod video;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -20,6 +22,8 @@ pub enum Error {
     Gpmf(String),
     #[error("lens calibration: {0}")]
     Calibration(String),
+    #[error("FFmpeg: {0}")]
+    Ffmpeg(String),
     #[error("{0}")]
     Unsupported(String),
 }

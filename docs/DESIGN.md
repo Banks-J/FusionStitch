@@ -25,8 +25,22 @@ therefore resampled only once, and flat video is not made from an intermediate
 
 Planes are stitched as YUV, without a trip through RGB.
 
-Still open: parallax between the lenses, matching their exposure, stabilisation,
-and rolling shutter.
+Still open: parallax between the lenses, stabilisation, and rolling shutter. A
+small constant yaw error between the lenses also remains with factory calibration
+alone. `--back-adjust` corrects it by hand until it is measured automatically.
+
+## Matching the lenses' brightness
+
+The lenses expose independently, and the difference changes from frame to frame.
+`exposure.rs` compares a ring around the seam that both lenses see and produces:
+
+- one overall difference per frame, from mid-tones only
+- 32 local differences around the seam, which fade out away from it, because
+  flare and haze differ from place to place
+
+Each lens is corrected by half. The curve leaves black and white unchanged, since
+a plain multiplication turns blown-out areas grey in one lens. Detail lost to
+white in one lens can't be recovered, so a visible edge can remain there.
 
 ## Container (planned)
 
