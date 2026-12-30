@@ -1,0 +1,22 @@
+/target/
+# Recordings and anything made from them stay on your own machine.
+/private/
+*.mp4
+*.MP4
+*.lrv
+*.LRV
+*.thm
+*.THM
+*.wav
+*.WAV
+*.mov
+*.jpg
+*.JPG
+*.jpeg
+*.png
+*.webp
+*.gpr
+*.GPR
+*.dng
+.env
+*token*

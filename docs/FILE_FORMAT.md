@@ -1,0 +1,40 @@
+# What the camera records
+
+Sources: GoPro's [GPMF documentation](https://github.com/gopro/gpmf-parser) and
+its public Fusion sample, plus the notes in the independent
+[fusion-studio-oss](https://github.com/drdoug007/fusion-studio-oss) project.
+
+## Files
+
+| Front card | Back card | Contents |
+| --- | --- | --- |
+| `GPFR0123.MP4` | `GPBK0123.MP4` | First chapter of clip 0123 |
+| `GF010123.MP4` | `GB010123.MP4` | Next chapter, then `GF02…` and so on |
+| `*.LRV` | `*.LRV` | Small preview copy, 736×720 |
+| | `*.WAV` | Four-channel audio |
+
+## Lens calibration
+
+Stored in the MP4 at `moov/udta/GPMF`, separate from the motion data track.
+
+| Key | Meaning | Status |
+| --- | --- | --- |
+| `POLY` | Radius in capture pixels = p0·a + p1·a² + p2·a³ + p3·a⁴, with angle a in radians | Used |
+| `MFOV` | Largest calibrated angle from the lens axis, degrees | Used |
+| `CTRY` | Vertical centre offset, positive up | Used |
+| `CTRX` | Horizontal centre offset. The crop appears to follow it already | Not applied |
+| `ANGX/Y/Z` | Back lens rotation, Rx·Ry·Rz, degrees | Used |
+| `SHFX/Y/Z` | Back lens position, probably millimetres | Not used yet |
+| `CAPW/CAPH` | Captured sensor area | Used |
+| `WEWC` | Pairs of encoded and captured width | Used |
+| `ACLS`, `ACLB`, `GYRB`, `ORNT` | Motion sensor corrections | Not used yet |
+| `LCTO`, `LCTR`, `HCTO`, `HCTR` | Unknown | |
+
+"Used" means the model fits what others measured. It still has to be confirmed
+on more real recordings.
+
+## Motion data
+
+The `gpmd` track holds gyroscope (3200 Hz), accelerometer (200 Hz),
+magnetometer, GPS, exposure time and sensor gain. **It includes the location and
+time of the recording**, so exports should leave it out by default.

@@ -1,0 +1,9 @@
+[package]
+name = "fusionstitch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+fusionstitch-core = { path = "../core" }

@@ -1,0 +1,35 @@
+# FusionStitch
+
+A free, open source replacement for GoPro Fusion Studio: it turns the front and
+back recordings of a GoPro Fusion into 360° or ordinary flat video.
+
+> **Early development.** There is no usable release yet. The stitching engine
+> works on synthetic test images; reading and writing video comes next.
+
+## Planned
+
+- A web interface, served by one container for Docker and Podman
+- 360° export with the metadata players need to recognise it
+- Flat video export with stabilisation and a camera direction you choose
+- Exports done on the CPU, so it behaves the same on every machine
+- Photos, later
+
+## What works now
+
+| Command | What it does |
+| --- | --- |
+| `fusionstitch scan FOLDER` | Lists clips and checks that both lenses are there |
+| `fusionstitch calibration FILE` | Shows the lens calibration in an original recording |
+| `fusionstitch tag360 FILE` | Marks an equirectangular MP4 as 360 video (changes the file) |
+
+Build with a current stable Rust: `cargo build --release`.
+
+## Documentation
+
+- [Design](docs/DESIGN.md): how the parts fit together, and why
+- [File format](docs/FILE_FORMAT.md): what the camera records
+- [Contributing](docs/CONTRIBUTING.md): setup, privacy rules, clean-room rules
+
+## Licence
+
+GPL-3.0. Not affiliated with or endorsed by GoPro.
