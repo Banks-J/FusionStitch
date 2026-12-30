@@ -67,7 +67,8 @@ impl Motion {
                     if let (Some(item), Some(at)) = (s.child(key), stamp(s)) {
                         let scale = s.child(b"SCAL").and_then(|i| i.numbers().first().copied());
                         let scale = scale.filter(|v| *v != 0.).unwrap_or(1.);
-                        out.push((at, item.numbers().iter().map(|v| v / scale).collect()));
+                        let values = item.numbers().iter().map(|v| v / scale).collect();
+                        out.push(Block { time: *time, stamp: at, values });
                     }
                 }
             }
@@ -90,24 +91,44 @@ impl Motion {
     }
 }
 
+/// Readings that were stored together, about a second's worth.
+struct Block {
+    /// Position in the video, in seconds.
+    time: f64,
+    /// Time of the first reading on the camera's clock, in seconds.
+    stamp: f64,
+    values: Vec<f64>,
+}
+
+/// Start of every block, in seconds from the start of the video.
+///
+/// The camera now and then writes a meaningless stamp. Such a block gets the
+/// usual distance from its position in the video instead.
+fn starts(blocks: &[Block], clock: f64) -> Vec<f64> {
+    let offsets: Vec<f64> = blocks.iter().map(|b| b.stamp - clock - b.time).collect();
+    let mut sorted = offsets.clone();
+    sorted.sort_by(f64::total_cmp);
+    let usual = sorted.get(sorted.len() / 2).copied().unwrap_or(0.);
+    let sound = |o: f64| if (o - usual).abs() < 0.2 { o } else { usual };
+    blocks.iter().zip(offsets).map(|(b, o)| b.time + sound(o)).collect()
+}
+
 /// Gives every reading its own time; blocks only carry the time of their first.
-fn spread(
-    blocks: &[(f64, Vec<f64>)],
-    clock: f64,
-    to_camera: impl Fn(Vec3) -> Vec3,
-) -> Vec<Reading> {
+fn spread(blocks: &[Block], clock: f64, to_camera: impl Fn(Vec3) -> Vec3) -> Vec<Reading> {
     let mut out: Vec<Reading> = Vec::new();
     let mut step = 0.;
-    for (i, (start, values)) in blocks.iter().enumerate() {
-        let (rows, _) = values.as_chunks::<3>();
+    let starts = starts(blocks, clock);
+    for (i, block) in blocks.iter().enumerate() {
+        let start = starts[i];
+        let (rows, _) = block.values.as_chunks::<3>();
         if rows.is_empty() {
             continue;
         }
-        if let Some((next, _)) = blocks.get(i + 1) {
+        if let Some(next) = starts.get(i + 1) {
             step = (next - start) / rows.len() as f64;
         }
         for (k, row) in rows.iter().enumerate() {
-            let time = start - clock + step * k as f64;
+            let time = start + step * k as f64;
             // Skip anything out of order.
             if out.last().is_none_or(|l| time > l.time) && row.iter().all(|v| v.is_finite()) {
                 out.push(Reading { time, value: to_camera(*row) });
@@ -346,6 +367,20 @@ mod tests {
             .collect();
         let motion = Motion::from_payloads(&blocks).unwrap();
         assert!(motion.gyro[0].time.abs() < 1e-6, "{}", motion.gyro[0].time);
+    }
+
+    #[test]
+    fn meaningless_stamp_does_not_end_the_data() {
+        let start = 7_000_000;
+        let good = |i: u64| start + i * 1_000_000;
+        let blocks: Vec<_> = (0..6u64)
+            .map(|i| (i as f64, block(good(i), if i == 2 { 1 << 63 } else { good(i) })))
+            .collect();
+        let motion = Motion::from_payloads(&blocks).unwrap();
+        for list in [&motion.gyro, &motion.accel] {
+            assert_eq!(list.len(), 600);
+            assert!(list.windows(2).all(|w| (w[1].time - w[0].time - 0.01).abs() < 1e-6));
+        }
     }
 
     #[test]

@@ -103,8 +103,9 @@ steadier view from it.
 
 1. Add up the gyroscope readings.
 2. Remove slow tilt drift with the accelerometer. Seen from outside the camera,
-   movement averages out over a few seconds and gravity remains. Long turns can
-   still pull the horizon slightly.
+   movement averages out over a few seconds and gravity remains. Against vertical
+   objects in a test clip, the horizon was off by about 3 degrees. Turns and
+   uncorrected sensor errors both contribute.
 3. Smooth the direction. The whole recording is known, so smoothing looks ahead
    as well as back and doesn't lag.
 4. Add the user's offset, such as 180° to face backwards. Keyframes are planned.

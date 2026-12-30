@@ -30,13 +30,17 @@ Stored in the MP4 at `moov/udta/GPMF`, separate from the motion data track.
 | `SHFX/Y/Z` | Back lens position, probably millimetres | Not used yet |
 | `CAPW/CAPH` | Captured sensor area | Used |
 | `WEWC` | Pairs of encoded and captured width | Used |
-| `ACLS`, `ACLB`, `GYRB`, `ORNT` | Motion sensor corrections | Not used yet |
+| `ACLS`, `ACLB`, `GYRB`, `ORNT` | Motion sensor corrections. The axis order and signs are not known: applied in stored order, `ACLB` made a test clip less level | Not used yet |
 | `LCTO`, `LCTR`, `HCTO`, `HCTR` | Unknown | |
 
 "Used" means the model fits what others measured. It still has to be confirmed
 on more real recordings.
 
 ## Motion data
+
+Stamps can be meaningless: a real recording had one block out of 196 with an
+accelerometer stamp of about 1.4 × 10¹⁹. Check them against the block's position in
+the video.
 
 Sensor axes, in terms of the front picture (x right, y up, z forward), for
 readings a, b, c in stored order:
