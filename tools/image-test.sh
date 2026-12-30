@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Checks a built image under the restrictions it is meant to run with.
+# Usage: tools/image-test.sh IMAGE   (set ENGINE=podman to use Podman)
+set -euo pipefail
+image=$1
+run() {
+  "${ENGINE:-docker}" run --rm --read-only --network none --cap-drop ALL \
+    --security-opt no-new-privileges --tmpfs /tmp "$@"
+}
+
+run "$image" --version
+
+# Writes video with both encoders, tags it, and lets FFmpeg read the tag back.
+run --entrypoint sh "$image" -euc '
+  [ "$(id -u)" -ne 0 ]
+  for codec in libx264 libx265; do
+    ffmpeg -v error -f lavfi -i testsrc2=s=640x320:r=30 -frames:v 30 \
+      -pix_fmt yuv420p -c:v $codec -y /tmp/t.mp4
+    fusionstitch tag360 /tmp/t.mp4
+    info=$(ffprobe -v error -count_frames -show_streams /tmp/t.mp4)
+    echo "$info" | grep -qi "projection=equirectangular"
+    echo "$info" | grep -q "nb_read_frames=30"
+    echo "$codec: ok"
+  done'

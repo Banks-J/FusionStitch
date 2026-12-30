@@ -30,7 +30,11 @@ and rolling shutter.
 
 ## Container (planned)
 
-- Recordings are mounted read-only.
+- Recordings stay on the browser's machine. The page sends the parts the backend
+  asks for, which are held in memory only. Mounting a folder read-only on the
+  backend will be possible too.
+- Clip settings are saved to and loaded from a small file through the browser.
+  The container keeps nothing.
 - The root filesystem is read-only, and working files go to `tmpfs`.
 - FFmpeg exchanges frames with the backend through pipes, not files.
 - Exports stream to the browser as a normal download, so nothing is written on
@@ -39,6 +43,10 @@ and rolling shutter.
   turned on, which requires a login.
 
 Swap can still move `tmpfs` contents to disk, unless the host limits it.
+
+Images are built by GitHub Actions and published with each release, or built
+locally from the same `Dockerfile`. `tools/image-test.sh` checks an image under
+these restrictions.
 
 ## Browser support
 

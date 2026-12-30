@@ -10,7 +10,7 @@ bad() { echo "privacy check: $1" >&2; fail=1; }
 # Only known text formats are allowed, so new kinds of file need a decision.
 while IFS= read -r -d '' f; do
   case "$f" in
-    LICENSE | Containerfile | .gitignore | .containerignore | .githooks/*) ;;
+    LICENSE | Dockerfile | .gitignore | .dockerignore | .githooks/*) ;;
     *.rs | *.toml | *.lock | *.md | *.yml | *.sh | *.html | *.css | *.js | *.svg) ;;
     *) bad "file type not allowed: $f" ;;
   esac

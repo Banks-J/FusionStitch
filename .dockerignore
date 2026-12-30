@@ -1,0 +1,6 @@
+# Only what the build needs, so stray recordings never enter an image.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!crates

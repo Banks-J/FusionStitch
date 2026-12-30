@@ -22,7 +22,17 @@ back recordings of a GoPro Fusion into 360° or ordinary flat video.
 | `fusionstitch calibration FILE` | Shows the lens calibration in an original recording |
 | `fusionstitch tag360 FILE` | Marks an equirectangular MP4 as 360 video (changes the file) |
 
-Build with a current stable Rust: `cargo build --release`.
+## Container image
+
+Releases will include a ready-made image, with the pull command in the release
+notes. To build it yourself, run this in a clone (Podman works too):
+
+```
+docker build -t fusionstitch .
+docker run --rm --network none -v /path/to/footage:/footage:ro fusionstitch scan /footage
+```
+
+Without a container: `cargo build --release` with a current stable Rust.
 
 ## Documentation
 
