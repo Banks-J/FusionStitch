@@ -53,6 +53,66 @@ impl Mat3 {
     }
 }
 
+impl Mat3 {
+    pub fn column(&self, i: usize) -> Vec3 {
+        std::array::from_fn(|row| self.0[row][i])
+    }
+
+    /// Orientation that looks along `forward` with `up` as close to up as possible.
+    pub fn looking(forward: Vec3, up: Vec3) -> Self {
+        let z = unit(forward).unwrap_or([0., 0., 1.]);
+        let x = unit(cross(up, z))
+            .or_else(|| unit(cross([0., 0., -1.], z)))
+            .or_else(|| unit(cross([1., 0., 0.], z)))
+            .unwrap_or([1., 0., 0.]);
+        let y = cross(z, x);
+        Self(std::array::from_fn(|i| [x[i], y[i], z[i]]))
+    }
+
+    /// Rotation about the vector's direction by its length in radians.
+    pub fn from_rotation_vector(v: Vec3) -> Self {
+        let angle = dot(v, v).sqrt();
+        let Some([x, y, z]) = unit(v) else { return Self::IDENTITY };
+        let (s, c) = angle.sin_cos();
+        let k = 1. - c;
+        Self([
+            [c + x * x * k, x * y * k - z * s, x * z * k + y * s],
+            [y * x * k + z * s, c + y * y * k, y * z * k - x * s],
+            [z * x * k - y * s, z * y * k + x * s, c + z * z * k],
+        ])
+    }
+
+    /// Shortest rotation that turns one direction into another.
+    pub fn between(from: Vec3, to: Vec3) -> Self {
+        let (Some(a), Some(b)) = (unit(from), unit(to)) else { return Self::IDENTITY };
+        let axis = cross(a, b);
+        let angle = dot(axis, axis).sqrt().atan2(dot(a, b));
+        let axis = unit(axis).unwrap_or_else(|| {
+            // Opposite directions: any axis at a right angle will do.
+            unit(cross(a, [1., 0., 0.])).unwrap_or([0., 0., 1.])
+        });
+        Self::from_rotation_vector(axis.map(|v| v * angle))
+    }
+
+    /// Removes rounding errors that build up over many multiplications.
+    pub fn tidy(&self) -> Self {
+        Self::looking(self.column(2), self.column(1))
+    }
+}
+
+fn dot(a: Vec3, b: Vec3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn unit(v: Vec3) -> Option<Vec3> {
+    let n = dot(v, v).sqrt();
+    (n > 1e-9).then(|| v.map(|x| x / n))
+}
+
 /// What the output image shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Projection {

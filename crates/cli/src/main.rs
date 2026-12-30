@@ -5,6 +5,7 @@ use fusionstitch_core::{
     calib::Calibration,
     clips,
     geom::{Mat3, Projection},
+    motion::{self, Motion, Stabilization, Track},
     spherical,
     stitch::View,
     video::{self, Job},
@@ -32,7 +33,7 @@ enum Command {
     /// Show the lens calibration stored in an original recording
     Calibration { file: PathBuf },
     /// Stitch a front and a back recording into one video
-    Stitch(StitchArgs),
+    Stitch(Box<StitchArgs>),
     /// Mark an equirectangular MP4 as 360 video, changing the file in place
     Tag360 { file: PathBuf },
 }
@@ -41,6 +42,12 @@ enum Command {
 enum Codec {
     H264,
     H265,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Heading {
+    Follow,
+    Fixed,
 }
 
 #[derive(ClapArgs)]
@@ -67,6 +74,22 @@ struct StitchArgs {
     pitch: f64,
     #[arg(long, default_value_t = 0., allow_negative_numbers = true)]
     roll: f64,
+    /// Steady the view with the camera's motion data
+    #[arg(short, long)]
+    stabilize: bool,
+    /// Direction of the steadied view: follow the camera, or stay as at the start
+    #[arg(long, value_enum, default_value = "follow", requires = "stabilize")]
+    heading: Heading,
+    /// Seconds of smoothing, from 0 (follow every movement) to about 5 (glide)
+    #[arg(long, default_value_t = 1., requires = "stabilize")]
+    smoothness: f64,
+    /// How level to keep the horizon, from 0 (tilts with the camera) to 100
+    #[arg(long, default_value_t = 100, requires = "stabilize",
+          value_parser = clap::value_parser!(u8).range(0..=100))]
+    horizon_lock: u8,
+    /// Shift the motion data if it is out of step with the picture, in ms
+    #[arg(long, default_value_t = 0., allow_negative_numbers = true, requires = "stabilize")]
+    sync_ms: f64,
     /// Width of the blend between the lenses, in degrees
     #[arg(long, default_value_t = 5.)]
     feather: f64,
@@ -124,7 +147,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
         Command::Calibration { file } => {
             println!("{:#?}", Calibration::read(&mut File::open(file)?)?);
         }
-        Command::Stitch(args) => stitch(args)?,
+        Command::Stitch(args) => stitch(*args)?,
         Command::Tag360 { file } => {
             spherical::tag_file(&mut OpenOptions::new().read(true).write(true).open(file)?)?;
             println!("360 metadata added");
@@ -155,6 +178,24 @@ fn stitch(a: StitchArgs) -> Result<(), Box<dyn Error>> {
         Some(fov) => (Projection::Flat { hfov_deg: fov.into() }, width * 9 / 16),
         None => (Projection::Equirectangular, width / 2),
     };
+    let track = if a.stabilize {
+        if !(0.0..=60.0).contains(&a.smoothness) || !(-1000.0..=1000.0).contains(&a.sync_ms) {
+            return Err("--smoothness must be 0 to 60 and --sync-ms -1000 to 1000".into());
+        }
+        let motion = Motion::read(&mut File::open(&a.front)?)?;
+        let options = Stabilization {
+            heading: match a.heading {
+                Heading::Follow => motion::Heading::Follow,
+                Heading::Fixed => motion::Heading::Fixed,
+            },
+            smoothness: a.smoothness,
+            horizon_lock: a.horizon_lock as f64 / 100.,
+            sync_offset: a.sync_ms / 1000.,
+        };
+        Some(Track::new(&motion, &options))
+    } else {
+        None
+    };
     let job = Job {
         front: a.front,
         back: a.back,
@@ -172,6 +213,7 @@ fn stitch(a: StitchArgs) -> Result<(), Box<dyn Error>> {
         crf: a.crf,
         preset: a.preset,
         match_exposure: !a.no_exposure_match,
+        track,
         limit: a.frames,
     };
     let start = Instant::now();

@@ -62,6 +62,7 @@ fn stitches_and_matches_exposure() {
         crf: 4,
         preset: "ultrafast".into(),
         match_exposure: true,
+        track: None,
         limit: None,
     };
     assert_eq!(video::stitch(&job, &cal, |_, _| ()).unwrap(), FRAMES as u64);

@@ -100,6 +100,159 @@ pub fn read_moov<R: Read + Seek>(file: &mut R) -> Result<(Vec<u8>, MoovPos)> {
     Err(Error::Mp4("no moov box (recording cut short?)".into()))
 }
 
+/// Largest metadata sample we are willing to read.
+const MAX_SAMPLE: u32 = 16 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sample {
+    pub offset: u64,
+    pub size: u32,
+    /// Presentation time in seconds.
+    pub time: f64,
+}
+
+/// Lists the samples of the first track whose format is `format` (e.g. `gpmd`).
+pub fn samples(moov: &[u8], format: &[u8; 4]) -> Result<Option<Vec<Sample>>> {
+    let root = find(moov, &[b"moov"])?.ok_or_else(|| Error::Mp4("no moov box".into()))?;
+    for trak in boxes(moov, root.body, root.end)?.into_iter().filter(|b| &b.kind == b"trak") {
+        let t = &moov[trak.start..trak.end];
+        let table = |kind: &[u8; 4]| {
+            find(t, &[b"trak", b"mdia", b"minf", b"stbl", kind])
+                .map(|b| b.map(|b| &t[b.body..b.end]))
+        };
+        if table(b"stsd")?.and_then(|d| d.get(12..16)) == Some(format) {
+            let get = |kind: &[u8; 4]| -> Result<&[u8]> {
+                table(kind)?.ok_or_else(|| {
+                    Error::Mp4(format!("no {} table", String::from_utf8_lossy(kind)))
+                })
+            };
+            let wide = table(b"co64")?;
+            let chunks = Fields(match wide {
+                Some(d) => d,
+                None => get(b"stco")?,
+            });
+            let (sizes, runs, times) =
+                (Fields(get(b"stsz")?), Fields(get(b"stsc")?), Fields(get(b"stts")?));
+            let start = track_start(moov, t)?;
+            let mdhd = find(t, &[b"trak", b"mdia", b"mdhd"])?
+                .ok_or_else(|| Error::Mp4("no mdhd box".into()))?;
+            let scale = timescale(&t[mdhd.body..mdhd.end])?;
+            return list(&sizes, &runs, &times, &chunks, wide.is_some(), scale, start).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Start of the first video track, on the same clock as [`Sample::time`].
+pub fn video_start(moov: &[u8]) -> Result<f64> {
+    let root = find(moov, &[b"moov"])?.ok_or_else(|| Error::Mp4("no moov box".into()))?;
+    for trak in boxes(moov, root.body, root.end)?.into_iter().filter(|b| &b.kind == b"trak") {
+        let t = &moov[trak.start..trak.end];
+        let hdlr = find(t, &[b"trak", b"mdia", b"hdlr"])?;
+        if hdlr.and_then(|h| t[h.body..h.end].get(8..12)) == Some(b"vide") {
+            return track_start(moov, t);
+        }
+    }
+    Err(Error::Mp4("no video track".into()))
+}
+
+/// Big-endian numbers in a table, with bounds checks.
+struct Fields<'a>(&'a [u8]);
+
+impl Fields<'_> {
+    fn u32(&self, at: usize) -> Result<u32> {
+        let b = self.0.get(at..at + 4).ok_or_else(|| Error::Mp4("table is cut short".into()))?;
+        Ok(u32::from_be_bytes(b.try_into().unwrap()))
+    }
+
+    fn u64(&self, at: usize) -> Result<u64> {
+        Ok((self.u32(at)? as u64) << 32 | self.u32(at + 4)? as u64)
+    }
+}
+
+/// Reads the time scale from an `mdhd` or `mvhd` body.
+fn timescale(body: &[u8]) -> Result<f64> {
+    let at = if body.first() == Some(&1) { 20 } else { 12 };
+    match Fields(body).u32(at)? {
+        0 => Err(Error::Mp4("time scale is zero".into())),
+        n => Ok(n as f64),
+    }
+}
+
+/// Offset that the edit list applies to a track, in seconds.
+fn track_start(moov: &[u8], trak: &[u8]) -> Result<f64> {
+    let Some(elst) = find(trak, &[b"trak", b"edts", b"elst"])? else { return Ok(0.) };
+    let need = |b: Option<BoxRef>| b.ok_or_else(|| Error::Mp4("no time scale".into()));
+    let mvhd = need(find(moov, &[b"moov", b"mvhd"])?)?;
+    let mdhd = need(find(trak, &[b"trak", b"mdia", b"mdhd"])?)?;
+    let movie = timescale(&moov[mvhd.body..mvhd.end])?;
+    let media = timescale(&trak[mdhd.body..mdhd.end])?;
+    let body = &trak[elst.body..elst.end];
+    let (f, wide) = (Fields(body), body.first() == Some(&1));
+    let mut start = 0.;
+    for i in 0..f.u32(4)? as usize {
+        let (duration, media_time) = if wide {
+            (f.u64(8 + 20 * i)? as f64, f.u64(16 + 20 * i)? as i64)
+        } else {
+            (f.u32(8 + 12 * i)? as f64, f.u32(12 + 12 * i)? as i32 as i64)
+        };
+        if media_time >= 0 {
+            return Ok(start - media_time as f64 / media);
+        }
+        start += duration / movie;
+    }
+    Ok(start)
+}
+
+fn list(
+    sizes: &Fields,
+    runs: &Fields,
+    times: &Fields,
+    chunks: &Fields,
+    wide: bool,
+    scale: f64,
+    start: f64,
+) -> Result<Vec<Sample>> {
+    let (fixed, count) = (sizes.u32(4)?, sizes.u32(8)? as usize);
+    if count > 1_000_000 {
+        return Err(Error::Mp4("implausibly many metadata samples".into()));
+    }
+    let (run_count, chunk_count) = (runs.u32(4)? as usize, chunks.u32(4)? as usize);
+    let (mut out, mut run) = (Vec::new(), 0);
+    let (mut entry, mut left, mut ticks) = (0, times.u32(8)?, 0u64);
+    for chunk in 0..chunk_count {
+        while run + 1 < run_count && runs.u32(8 + 12 * (run + 1))? as usize <= chunk + 1 {
+            run += 1;
+        }
+        let mut offset =
+            if wide { chunks.u64(8 + 8 * chunk)? } else { chunks.u32(8 + 4 * chunk)? as u64 };
+        for _ in 0..runs.u32(12 + 12 * run)? {
+            if out.len() == count {
+                return Ok(out);
+            }
+            let size = if fixed != 0 { fixed } else { sizes.u32(12 + 4 * out.len())? };
+            if size > MAX_SAMPLE {
+                return Err(Error::Mp4("metadata sample is implausibly large".into()));
+            }
+            out.push(Sample { offset, size, time: start + ticks as f64 / scale });
+            offset += size as u64;
+            while left == 0 {
+                entry += 1;
+                left = times.u32(8 + 8 * entry)?;
+            }
+            left -= 1;
+            ticks += times.u32(12 + 8 * entry)? as u64;
+            if left == 0 && entry + 1 < times.u32(4)? as usize {
+                entry += 1;
+                left = times.u32(8 + 8 * entry)?;
+            } else if left == 0 {
+                left = u32::MAX; // tolerate a table that is one entry short
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

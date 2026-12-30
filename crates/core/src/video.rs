@@ -5,6 +5,7 @@ use crate::{
     calib::Calibration,
     exposure::ExposureMatcher,
     geom::Projection,
+    motion::Track,
     spherical,
     stitch::{Plane, PlaneKind, StitchMap, View},
     Error, Result,
@@ -44,6 +45,8 @@ pub struct Job {
     pub crf: u8,
     pub preset: String,
     pub match_exposure: bool,
+    /// Steadies the view; `view.rotation` is then relative to the steadied one.
+    pub track: Option<Track>,
     /// Stop after this many frames.
     pub limit: Option<u64>,
 }
@@ -153,6 +156,15 @@ fn encode(job: &Job, fps: &str) -> Result<Child> {
     start(c)
 }
 
+/// Turns a frame rate like `30000/1001` into the length of a frame.
+fn frame_seconds(fps: &str) -> Result<f64> {
+    let (a, b) = fps.split_once('/').unwrap_or((fps, "1"));
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(a), Ok(b)) if a > 0. && b > 0. => Ok(b / a),
+        _ => Err(Error::Ffmpeg(format!("unexpected frame rate {fps}"))),
+    }
+}
+
 /// Stitches a whole recording. `progress` receives (frames done, total if known).
 pub fn stitch(
     job: &Job,
@@ -168,9 +180,11 @@ pub fn stitch(
     }
     let src = (info.width, info.height);
     let (out_planes, src_planes) = (plane_sizes(job.size), plane_sizes(src));
-    let map =
-        |i: usize| StitchMap::new(cal, &job.view, job.size, src, out_planes[i], src_planes[i]);
-    let (luma, chroma) = (map(0), map(1));
+    let map = |i: usize, view: &View| {
+        StitchMap::new(cal, view, job.size, src, out_planes[i], src_planes[i])
+    };
+    let mut maps = [map(0, &job.view), map(1, &job.view)];
+    let seconds_per_frame = frame_seconds(&info.fps)?;
     let mut exposure = job.match_exposure.then(|| ExposureMatcher::new(cal, src));
     let total = match (info.frames, back.frames) {
         (Some(a), Some(b)) => Some(a.min(b).min(job.limit.unwrap_or(u64::MAX))),
@@ -186,9 +200,15 @@ pub fn stitch(
             let (Ok(f), Ok(b)) = (front_rx.recv(), back_rx.recv()) else { break };
             let (f, b) = (f?, b?);
             let light = exposure.as_mut().map(|e| e.update(&f[0], &b[0])).unwrap_or_default();
+            if let Some(track) = &job.track {
+                let steady = track.rotation(done as f64 * seconds_per_frame);
+                let view = View { rotation: steady.mul(&job.view.rotation), ..job.view };
+                maps = [map(0, &view), map(1, &view)];
+            }
+            let [luma, chroma] = &maps;
             for i in 0..3 {
                 let (map, kind) =
-                    if i == 0 { (&luma, PlaneKind::Luma) } else { (&chroma, PlaneKind::Chroma) };
+                    if i == 0 { (luma, PlaneKind::Luma) } else { (chroma, PlaneKind::Chroma) };
                 let plane = map.render(&f[i], &b[i], &light, kind);
                 sink.write_all(&plane.data)
                     .map_err(|_| Error::Ffmpeg("the encoder stopped early".into()))?;

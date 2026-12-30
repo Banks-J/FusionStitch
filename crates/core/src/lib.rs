@@ -7,6 +7,7 @@ pub mod exposure;
 pub mod geom;
 pub mod gpmf;
 pub mod lens;
+pub mod motion;
 pub mod mp4;
 pub mod spherical;
 pub mod stitch;

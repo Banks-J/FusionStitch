@@ -25,7 +25,7 @@ therefore resampled only once, and flat video is not made from an intermediate
 
 Planes are stitched as YUV, without a trip through RGB.
 
-Still open: parallax between the lenses, stabilisation, and rolling shutter. A
+Still open: parallax between the lenses, and rolling shutter. A
 small constant yaw error between the lenses also remains with factory calibration
 alone. `--back-adjust` corrects it by hand until it is measured automatically.
 
@@ -75,12 +75,26 @@ start updated at the end. The plan is to write the video as a series of
 complete `mdat` boxes followed by the index. That is a standard, unfragmented
 MP4 that never needs seeking. It has to be tested in common players.
 
-## Camera direction (planned)
+## Stabilisation
 
-1. Level the horizon using the accelerometer and gyroscope.
-2. Follow a smoothed version of the camera's own heading. Exports know the whole
-   recording, so smoothing looks ahead as well as back and doesn't lag.
-3. Add the user's offset, such as 180° to face backwards, and any keyframes.
+`motion.rs` works out the camera's orientation 200 times a second and builds a
+steadier view from it.
+
+1. Add up the gyroscope readings.
+2. Remove slow tilt drift with the accelerometer. Seen from outside the camera,
+   movement averages out over a few seconds and gravity remains. Long turns can
+   still pull the horizon slightly.
+3. Smooth the direction. The whole recording is known, so smoothing looks ahead
+   as well as back and doesn't lag.
+4. Add the user's offset, such as 180° to face backwards. Keyframes are planned.
+
+| Option | Effect |
+| --- | --- |
+| `--stabilize` | Turns it on |
+| `--smoothness` | Seconds of smoothing: 0 follows every movement, about 5 glides |
+| `--horizon-lock` | 100 keeps the horizon level, 0 tilts with the camera |
+| `--heading fixed` | Keeps facing the starting direction. Heading drifts slowly, as nothing corrects it |
+| `--sync-ms` | Shifts the motion data if it is out of step |
 
 Following the GPS direction of travel could be an option later. GPS is no use
 indoors or when nearly still, so it can't be the only method.

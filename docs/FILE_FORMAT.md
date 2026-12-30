@@ -38,6 +38,19 @@ on more real recordings.
 
 ## Motion data
 
+Sensor axes, in terms of the front picture (x right, y up, z forward), for
+readings a, b, c in stored order:
+
+| Stream | x | y | z |
+| --- | --- | --- | --- |
+| `GYRO` | b | −c | −a |
+| `ACCL` | −b | c | a |
+
+`STMP` gives microseconds on the camera's clock. The first `SHUT` stamp belongs
+to the first frame of the block, and the picture matches the gyroscope about
+27 ms before that stamp. These values were measured by comparing image motion
+with the gyroscope on one camera at 5.2K, 30 frames per second.
+
 The `gpmd` track holds gyroscope (3200 Hz), accelerometer (200 Hz),
 magnetometer, GPS, exposure time and sensor gain. **It includes the location and
 time of the recording**, so exports should leave it out by default.
