@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import { Pair, View, fromView, multiply, transpose } from './view.js';
+
+const $ = id => document.getElementById(id);
+const STYLES = { natural: [0.3, 50], steady: [1, 100], glide: [4, 100] };
+const SIZES = {
+  360: [[3840, '4K (3840 × 1920)'], [5120, '5K (5120 × 2560)'], [1920, 'Small (1920 × 960)']],
+  flat: [[1920, '1080p'], [2560, '1440p'], [3840, '4K'], [1280, '720p']],
+};
+
+const files = new Map();       // number -> File; the server only knows the numbers
+let clips = [];
+let socket, token, view, pair, clip, info, poses;
+let calibrationFile = null;    // number of the last file picked for its calibration
+let turn = 0, measured = null, seamTouched = false;
+let look = { yaw: 0, pitch: 0, fov: 90 };  // where the user looks in the 360 preview
+let dirty = false, exporting = false;
+
+function problem(text) {
+  $('problem-text').textContent = text || '';
+  $('problem').hidden = !text;
+}
+
+// --- Connection -------------------------------------------------------------
+
+function connect() {
+  socket = new WebSocket(`ws://${location.host}/ws`);
+  socket.binaryType = 'arraybuffer';
+  socket.onmessage = event => handle(JSON.parse(event.data));
+  socket.onclose = () => {
+    token = null;
+    setExporting(false);
+    problem('The connection to FusionStitch was lost. Start it again, then reload this page.');
+  };
+}
+
+const send = message => socket.send(JSON.stringify(message));
+
+async function sendPiece({ request, file, offset, length }) {
+  try {
+    const data = new Uint8Array(await files.get(file).slice(offset, offset + length).arrayBuffer());
+    const out = new Uint8Array(4 + data.length);
+    new DataView(out.buffer).setUint32(0, request, true);
+    out.set(data, 4);
+    socket.send(out);
+  } catch {
+    send({ type: 'unreadable', request });
+    problem('A recording can no longer be read. Was it moved, or its card removed?');
+  }
+}
+
+function handle(m) {
+  if (m.type === 'read') return sendPiece(m);
+  if (m.type === 'session') { token = m.token; return; }
+  if (m.type === 'progress') return showProgress(m);
+  if (m.type === 'exported') {
+    setExporting(false);
+    $('export-result').textContent = `Finished in ${clock(m.seconds)}. Your browser saved the video with its downloads.`;
+    return;
+  }
+  if (m.type === 'export_failed') {
+    setExporting(false);
+    $('export-result').textContent = m.text;
+    return;
+  }
+  if (m.turn !== turn) return;  // about a clip that has been closed
+  if (m.type === 'no_calibration') {
+    $('calibration').hidden = false;
+    note('Waiting for a lens calibration');
+  } else if (m.type === 'open_failed') {
+    note('');
+    problem(`This clip can't be opened: ${m.text}`);
+  } else if (m.type === 'opened') opened(m);
+  else if (m.type === 'seam') {
+    measured = m.adjust;
+    info.measured = true;
+    if (!seamTouched) useMeasured();
+    showSeam();
+  }
+}
+
+async function ask(what, body) {
+  const answer = await fetch(`/s/${token}/${what}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  if (!answer.ok) throw Error(await answer.text());
+  return answer;
+}
+
+// --- Choosing files ----------------------------------------------------------
+
+/** Same rules as crates/core/src/clips.rs. */
+function parseName(name) {
+  const m = /^(?:GP(FR|BK)|G([FB])(\d\d))(\d{4})((?:[^0-9a-z].*)?)\.(MP4|LRV)$/i.exec(name);
+  if (!m) return null;
+  const side = (m[1] || m[2]).toUpperCase().startsWith('F') ? 0 : 1;
+  return { side, part: Number(m[3] || 0), number: m[4], extra: m[5], small: m[6].toUpperCase() === 'LRV' };
+}
+
+function register(file) {
+  const id = files.size + 1;
+  files.set(id, file);
+  return id;
+}
+
+function addFiles(list) {
+  const known = new Set([...files.values()].map(f => `${f.name}/${f.size}/${f.lastModified}`));
+  const added = [];
+  for (const file of list) {
+    const name = parseName(file.name);
+    if (!name || known.has(`${file.name}/${file.size}/${file.lastModified}`)) continue;
+    const id = register(file);
+    added.push([id, file.size]);
+    const key = `${name.number}/${name.part}/${name.extra}`;
+    let entry = clips.find(c => c.key === key);
+    if (!entry) clips.push(entry = { key, ...name, video: [], small: [] });
+    entry[name.small ? 'small' : 'video'][name.side] = id;
+  }
+  if (added.length) send({ type: 'files', files: added });
+  clips.sort((a, b) => a.key.localeCompare(b.key));
+  problem(clips.length ? '' : 'No Fusion recordings found. Their names start with GPFR and GPBK, or GF and GB.');
+  showClips();
+}
+
+const title = c => `Clip ${c.number}${c.part ? `, part ${c.part + 1}` : ''}`;
+
+function showClips() {
+  $('clips').replaceChildren(...clips.map(c => {
+    const missing = ['front', 'back'].filter((_, i) => !c.video[i]);
+    const item = document.createElement('li');
+    const text = document.createElement('span');
+    const detail = document.createElement('small');
+    text.textContent = title(c);
+    detail.textContent = missing.length ? `The ${missing.join(' and ')} .MP4 is missing`
+      : [c.extra.replace(/^[-_. ]+/, ''), c.small[0] && c.small[1] ? 'with preview files' : 'no .LRV preview files']
+        .filter(Boolean).join(', ');
+    text.append(detail);
+    const button = document.createElement('button');
+    button.textContent = 'Open';
+    button.disabled = missing.length > 0;
+    button.onclick = () => open(c);
+    item.append(text, button);
+    return item;
+  }));
+}
+
+async function droppedFiles(transfer) {
+  const out = [];
+  const walk = async entry => {
+    if (entry.isFile) return out.push(await new Promise((ok, no) => entry.file(ok, no)));
+    const reader = entry.createReader();
+    for (;;) {
+      // Folders are handed over in batches.
+      const batch = await new Promise((ok, no) => reader.readEntries(ok, no));
+      if (!batch.length) break;
+      for (const e of batch) await walk(e);
+    }
+  };
+  const entries = [...transfer.items].map(i => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length) return [...transfer.files];
+  for (const e of entries) await walk(e);
+  return out;
+}
+
+// --- Opening a clip -------------------------------------------------------------
+
+function open(c) {
+  if (!token) return;
+  closeClip();
+  clip = c;
+  turn++;
+  $('start').hidden = true;
+  $('editor').hidden = false;
+  $('back-to-clips').hidden = false;
+  $('clip-name').textContent = title(c);
+  try {
+    view ??= new View($('picture'));
+  } catch (e) { problem(e.message); }
+  requestOpen();
+}
+
+function requestOpen() {
+  const small = clip.small[0] && clip.small[1];
+  note('Reading the recordings…');
+  $('calibration').hidden = true;
+  send({
+    type: 'open', turn, front: clip.video[0], back: clip.video[1],
+    preview: small ? clip.small : clip.video,
+    calibration: [calibrationFile, ...(small ? clip.small : [])].filter(Boolean),
+  });
+}
+
+function closeClip() {
+  pair?.close();
+  pair = info = poses = measured = null;
+  seamTouched = false;
+  look = { yaw: 0, pitch: 0, fov: 90 };
+  hideStill();
+  problem('');
+  $('export-result').textContent = '';
+  setSliders({ 'seam-yaw': 0, 'seam-pitch': 0, 'seam-roll': 0 });
+  $('export').disabled = $('full').disabled = $('play').disabled = true;
+}
+
+function opened(m) {
+  info = m;
+  $('time').max = Math.max(0, m.frames - 1);
+  $('time').value = 0;
+  $('steady-group').disabled = !m.has_motion;
+  if (!m.has_motion) setStyle('off');
+  $('export').disabled = exporting;
+  $('full').disabled = false;
+  showSeam();
+  showClock();
+  const small = clip.small[0] && clip.small[1];
+  const chosen = (small ? clip.small : clip.video).map(id => files.get(id));
+  if (view) {
+    pair = new Pair(chosen, m.previews.map(p => p.start), (i, video) => {
+      view.upload(i, video);
+      if (i === 0 && pair?.playing) {
+        $('time').value = currentFrame();
+        showClock();
+      }
+      dirty = true;
+    });
+    const mine = pair;
+    mine.ready.then(() => {
+      if (mine !== pair) return;
+      note('');
+      $('play').disabled = false;
+      mine.seek(0);
+      mine.videos[0].onended = () => { mine.pause(); $('play').textContent = 'Play'; };
+      dirty = true;
+    }, e => { if (mine === pair) { note(''); problem(e.message); } });
+  }
+  if (!view) note('No preview in this browser. Full-quality frames and exports still work.');
+  loadPoses();
+}
+
+// --- Settings ---------------------------------------------------------------------
+
+const num = id => Number($(id).value);
+const mode = () => document.querySelector('[name=mode]:checked').value;
+const style = () => document.querySelector('[name=style]:checked').value;
+
+const steady = () => style() === 'off' || !info?.has_motion ? null : {
+  fixed_heading: $('fixed').checked, smoothness: num('smoothness'),
+  horizon: num('horizon') / 100, sync_ms: num('sync'),
+};
+
+const settings = () => ({
+  flat_fov: mode() === 'flat' ? num('fov') : null,
+  yaw: num('yaw'), pitch: num('pitch'), roll: num('roll'),
+  steady: steady(), feather: num('feather'), match_exposure: $('exposure').checked,
+  back_adjust: ['seam-yaw', 'seam-pitch', 'seam-roll'].map(num),
+});
+
+const UNITS = {
+  smoothness: v => `${v.toFixed(1)} s`, horizon: v => `${v}%`, sync: v => `${v} ms`,
+  'seam-yaw': v => `${v.toFixed(2)}°`, 'seam-pitch': v => `${v.toFixed(2)}°`, 'seam-roll': v => `${v.toFixed(2)}°`,
+};
+
+function showValue(input) {
+  const output = input.parentElement.querySelector('output');
+  if (output) output.textContent = (UNITS[input.id] || (v => `${Math.round(v)}°`))(Number(input.value));
+}
+
+function setSliders(values) {
+  for (const [id, value] of Object.entries(values)) {
+    $(id).value = value;
+    showValue($(id));
+  }
+}
+
+function setStyle(name) {
+  document.querySelector(`[name=style][value=${name}]`).checked = true;
+  if (STYLES[name]) setSliders({ smoothness: STYLES[name][0], horizon: STYLES[name][1] });
+}
+
+function useMeasured() {
+  const [yaw, pitch, roll] = measured || [0, 0, 0];
+  setSliders({ 'seam-yaw': yaw, 'seam-pitch': pitch, 'seam-roll': roll });
+  seamTouched = false;
+  changed();
+}
+
+function showSeam() {
+  $('seam-state').textContent = seamTouched ? 'Adjusted by hand.'
+    : measured ? 'Aligned automatically.'
+    : info && !info.measured ? 'Measuring the alignment…'
+    : 'Too little detail near the seam to measure. Using the factory calibration.';
+  $('seam-auto').disabled = !measured;
+}
+
+function showMode() {
+  document.body.className = `mode-${mode()}`;
+  $('size').replaceChildren(...SIZES[mode()].map(([value, text]) => new Option(text, value)));
+  changed();
+}
+
+let poseTimer, poseCount = 0;
+function loadPoses() {
+  clearTimeout(poseTimer);
+  poseTimer = setTimeout(async () => {
+    const wanted = steady(), count = ++poseCount;
+    if (!wanted || !token) { poses = null; dirty = true; return; }
+    try {
+      const data = await (await ask('track', wanted)).arrayBuffer();
+      if (count === poseCount) { poses = new Float32Array(data); dirty = true; }
+    } catch (e) { problem(e.message); }
+  }, 80);
+}
+
+function changed() {
+  hideStill();
+  dirty = true;
+}
+
+// --- Picture ------------------------------------------------------------------------
+
+const rows = (list, at) => [0, 3, 6].map(i => [...list.subarray(at + i, at + i + 3)]);
+const frameAt = time => Math.max(0, Math.min(info.frames - 1, Math.round(time / info.seconds_per_frame)));
+const currentFrame = () => pair?.times[0] == null ? num('time') : frameAt(pair.times[0]);
+
+function draw() {
+  requestAnimationFrame(draw);
+  if (!dirty || !view || !info || !pair || pair.times.includes(null)) return;
+  dirty = false;
+  const s = settings();
+  let wanted = fromView(s.yaw, s.pitch, s.roll);
+  const map = mode() === '360' && $('map').checked;
+  if (mode() === '360' && !map) wanted = multiply(wanted, fromView(look.yaw, look.pitch, 0));
+  // Each lens uses the camera's orientation at the time of its own frame, so
+  // small timing differences between the two videos don't show.
+  const steadied = poses && rows(poses, currentFrame() * 18 + 9);
+  const turns = info.lenses.map((lens, i) => {
+    let turn = wanted;
+    if (steadied) turn = multiply(transpose(rows(poses, frameAt(pair.times[i]) * 18)), multiply(steadied, wanted));
+    if (i === 1) turn = multiply(transpose(fromView(...s.back_adjust)), turn);
+    return multiply(lens.rotation, turn);
+  });
+  const flat = mode() === 'flat';
+  view.draw(info.lenses, turns, flat ? s.flat_fov : map ? 0 : look.fov, s.feather, flat ? 16 / 9 : map ? 2 : 0);
+}
+
+const note = text => { $('stage-note').textContent = text; };
+
+function clock(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  const pad = n => String(n).padStart(2, '0');
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`
+    : `${Math.floor(s / 60)}:${pad(s % 60)}`;
+}
+
+function showClock() {
+  if (info) $('clock').textContent = `${clock(num('time') * info.seconds_per_frame)} / ${clock(info.frames * info.seconds_per_frame)}`;
+}
+
+let stillCount = 0;
+function hideStill() {
+  stillCount++;
+  if ($('still').hidden) return;
+  URL.revokeObjectURL($('still').src);
+  $('still').removeAttribute('src');
+  $('still').hidden = true;
+}
+
+async function showStill() {
+  if (pair?.playing) togglePlay();
+  hideStill();
+  const count = stillCount;
+  note('Rendering this frame…');
+  $('full').disabled = true;
+  try {
+    const answer = await ask('still', { look: settings(), width: Number($('size').value), frame: currentFrame() });
+    const image = await answer.blob();
+    if (count === stillCount) {
+      $('still').src = URL.createObjectURL(image);
+      $('still').hidden = false;
+    }
+  } catch (e) { problem(e.message); }
+  $('full').disabled = false;
+  note('');
+}
+
+function togglePlay() {
+  if (!pair) return;
+  hideStill();
+  if (pair.playing) pair.pause();
+  else pair.play().catch(e => problem(e.message));
+  $('play').textContent = pair.playing ? 'Pause' : 'Play';
+}
+
+// --- Export ------------------------------------------------------------------------------
+
+function setExporting(on) {
+  exporting = on;
+  $('exporting').hidden = !on;
+  $('export').disabled = on || !info;
+  if (on) {
+    $('progress').removeAttribute('value');
+    $('progress-text').textContent = 'Starting…';
+  }
+}
+
+function showProgress({ done, total, seconds }) {
+  const speed = done / seconds;
+  $('progress').value = total ? done / total : 0;
+  const left = total && done > 10 ? `, about ${clock((total - done) / speed)} left` : '';
+  $('progress-text').textContent = `${total ? Math.floor(done / total * 100) : 0}% at ${speed.toFixed(1)} frames per second${left}`;
+}
+
+async function startExport() {
+  problem('');
+  $('export-result').textContent = '';
+  if (pair?.playing) togglePlay();
+  setExporting(true);
+  try {
+    await ask('export', {
+      look: settings(), width: Number($('size').value), h265: $('format').value === 'h265',
+      crf: Number($('quality').value), preset: $('preset').value,
+    });
+    const link = document.createElement('a');
+    const part = clip.part ? `_part${clip.part + 1}` : '';
+    link.download = `fusion_${clip.number}${part}_${mode()}.mp4`;
+    link.href = `/s/${token}/export/${link.download}`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+  } catch (e) {
+    setExporting(false);
+    $('export-result').textContent = e.message;
+  }
+}
+
+// --- Wiring --------------------------------------------------------------------------------
+
+for (const id of ['pick-files', 'pick-folder']) {
+  $(id).onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
+}
+$('pick-calibration').onchange = e => {
+  const [file] = e.target.files;
+  e.target.value = '';
+  if (!file || !clip) return;
+  calibrationFile = register(file);
+  send({ type: 'files', files: [[calibrationFile, file.size]] });
+  turn++;
+  requestOpen();
+};
+addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add('over'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) $('drop').classList.remove('over'); });
+addEventListener('drop', async e => {
+  e.preventDefault();
+  $('drop').classList.remove('over');
+  if (!$('start').hidden) addFiles(await droppedFiles(e.dataTransfer));
+});
+addEventListener('beforeunload', e => { if (exporting) e.preventDefault(); });
+addEventListener('resize', () => { dirty = true; });
+
+$('back-to-clips').onclick = () => {
+  if (exporting) return problem('An export is running. Stop it first, or wait until it is finished.');
+  closeClip();
+  turn++;
+  clip = null;
+  $('editor').hidden = $('back-to-clips').hidden = true;
+  $('start').hidden = false;
+  $('clip-name').textContent = '';
+};
+$('problem-close').onclick = () => problem('');
+$('play').onclick = togglePlay;
+$('mute').onclick = () => {
+  const on = $('mute').getAttribute('aria-pressed') !== 'true';
+  $('mute').setAttribute('aria-pressed', on);
+  $('mute').textContent = on ? 'Unmute' : 'Mute';
+  if (pair) pair.videos[0].muted = on;
+};
+$('time').oninput = () => { hideStill(); pair?.seek(num('time') * info.seconds_per_frame); showClock(); };
+$('full').onclick = showStill;
+$('export').onclick = startExport;
+$('cancel').onclick = () => send({ type: 'cancel' });
+$('seam-auto').onclick = () => { useMeasured(); showSeam(); };
+
+document.querySelectorAll('[name=mode]').forEach(r => { r.onchange = showMode; });
+document.querySelectorAll('[name=style]').forEach(r => { r.onchange = () => { setStyle(r.value); changed(); loadPoses(); }; });
+document.querySelectorAll('[data-yaw]').forEach(b => {
+  b.onclick = () => { setSliders({ yaw: b.dataset.yaw }); look.yaw = look.pitch = 0; changed(); };
+});
+document.querySelectorAll('.slider input').forEach(input => {
+  input.oninput = () => {
+    showValue(input);
+    if (input.id.startsWith('seam-')) { seamTouched = true; showSeam(); }
+    changed();
+    if (['smoothness', 'horizon', 'sync'].includes(input.id)) loadPoses();
+  };
+  showValue(input);
+});
+$('fixed').onchange = () => { changed(); loadPoses(); };
+$('map').onchange = $('exposure').onchange = changed;
+
+let drag = null;
+const wrap = a => ((a + 540) % 360) - 180;
+$('picture').onpointerdown = e => { drag = [e.clientX, e.clientY]; $('picture').setPointerCapture(e.pointerId); };
+$('picture').onpointerup = $('picture').onpointercancel = () => { drag = null; };
+$('picture').onpointermove = e => {
+  if (!drag) return;
+  const [dx, dy] = [e.clientX - drag[0], e.clientY - drag[1]];
+  drag = [e.clientX, e.clientY];
+  const flat = mode() === 'flat';
+  const degrees = (flat ? num('fov') : $('map').checked ? 360 : look.fov) / $('picture').clientWidth;
+  if (flat || $('map').checked) {
+    setSliders({
+      yaw: wrap(num('yaw') - dx * degrees),
+      pitch: Math.max(-90, Math.min(90, num('pitch') + dy * degrees)),
+    });
+  } else {
+    look.yaw = wrap(look.yaw - dx * degrees);
+    look.pitch = Math.max(-90, Math.min(90, look.pitch + dy * degrees));
+  }
+  changed();
+};
+$('picture').addEventListener('wheel', e => {
+  e.preventDefault();
+  const step = Math.sign(e.deltaY) * 4;
+  if (mode() === 'flat') setSliders({ fov: num('fov') + step });
+  else look.fov = Math.max(30, Math.min(130, look.fov + step));
+  changed();
+}, { passive: false });
+
+setStyle('natural');
+showMode();
+connect();
+requestAnimationFrame(draw);

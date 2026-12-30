@@ -6,8 +6,9 @@ One Rust program does the work and serves the web interface.
 
 - **Backend:** finds clips, reads metadata, stitches, runs the export queue.
   FFmpeg decodes and encodes.
-- **Web interface:** previews and settings. Previews are stitched in the browser
-  with WebGL from the camera's small `.LRV` files.
+- **Web interface:** previews and settings. The browser plays the camera's small
+  `.LRV` files itself and stitches them with WebGL, using the same maths. The
+  brightness matching is only in exports and full-quality frames.
 - **Export is CPU only.** It needs no drivers or GPU access, gives the same
   result everywhere, and x264/x265 compress slightly better than hardware
   encoders. The cost is speed.
@@ -27,9 +28,12 @@ therefore resampled only once, and flat video is not made from an intermediate
 
 Planes are stitched as YUV, without a trip through RGB.
 
-Still open: parallax between the lenses, and rolling shutter. A
-small constant yaw error between the lenses also remains with factory calibration
-alone. `--back-adjust` corrects it by hand until it is measured automatically.
+Still open: parallax between the lenses, and rolling shutter.
+
+A small constant yaw error between the lenses remains with factory calibration
+alone. `seam.rs` measures it by matching details that both lenses see in eight
+frames. It separates a turned lens from parallax, because the two shift details
+in different patterns around the seam.
 
 ## Matching the lenses' brightness
 
@@ -44,19 +48,19 @@ Each lens is corrected by half. The curve leaves black and white unchanged, sinc
 a plain multiplication turns blown-out areas grey in one lens. Detail lost to
 white in one lens can't be recovered, so a visible edge can remain there.
 
-## Container (planned)
+## Container
 
 - Recordings stay on the browser's machine. The page sends the parts the backend
   asks for, which are held in memory only. Mounting a folder read-only on the
   backend will be possible too.
-- Clip settings are saved to and loaded from a small file through the browser.
-  The container keeps nothing.
+- The container keeps nothing. Clip settings will be saved to and loaded from a
+  small file through the browser.
 - The root filesystem is read-only, and working files go to `tmpfs`.
 - FFmpeg exchanges frames with the backend through pipes, not files.
 - Exports stream to the browser as a normal download, so nothing is written on
-  the machine running the container. The browser can be on another computer.
-- It runs without root. It listens on the local machine unless network access is
-  turned on, which requires a login.
+  the machine running the container.
+- It runs without root, and is published on the local machine only. Network
+  access will come with a login.
 
 Swap can still move `tmpfs` contents to disk, unless the host limits it.
 
@@ -70,12 +74,27 @@ Firefox and Chromium-based browsers, including over plain HTTP on a home
 network. That rules out APIs limited to HTTPS or to Chromium, such as WebCodecs,
 WebGPU and the file system picker.
 
-## Streaming exports (planned)
+## Reading recordings from the browser
+
+The page gives each file a number and announces its size over a WebSocket. When
+the backend needs part of a file, it asks for that 1 MB piece. FFmpeg reads
+recordings through a local address that is backed by these requests, so nothing
+is uploaded in advance. About 48 MB of recent pieces are kept in memory.
+
+## Streaming exports
 
 A download can't be changed after it is sent, but MP4 files normally need their
-start updated at the end. The plan is to write the video as a series of
-complete `mdat` boxes followed by the index. That is a standard, unfragmented
-MP4 that never needs seeking. It has to be tested in common players.
+start updated at the end. `mux.rs` therefore turns FFmpeg's fragmented output into
+a series of complete `mdat` boxes followed by the index. The result is an ordinary,
+unfragmented MP4 that never needs seeking.
+
+If an export fails, the download is broken off, so that it can't pass for a
+complete file.
+
+## Access
+
+There is no login yet. The server answers only to local host names and to
+requests from its own page, which also stops other websites from using it.
 
 ## Stabilisation
 

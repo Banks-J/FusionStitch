@@ -6,17 +6,38 @@ use crate::{
     exposure::ExposureMatcher,
     geom::Projection,
     motion::Track,
+    mux::StreamMuxer,
+    seam::{self, SeamFit},
     spherical,
     stitch::{Plane, PlaneKind, StitchMap, View},
     Error, Result,
 };
 use std::{
+    ffi::OsString,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{sync_channel, Receiver},
     thread,
 };
+
+/// A recording that FFmpeg can open.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Input(OsString);
+
+impl Input {
+    /// Marked as a file, so that odd names can't act as options or protocols.
+    pub fn file(path: &Path) -> Self {
+        let mut s = OsString::from("file:");
+        s.push(path);
+        Self(s)
+    }
+
+    /// A recording served over HTTP by this program itself.
+    pub fn local_url(port: u16, path: &str) -> Self {
+        Self(format!("http://127.0.0.1:{port}/{path}").into())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoInfo {
@@ -33,22 +54,35 @@ pub enum Codec {
     H265,
 }
 
+/// Everything that decides how a picture looks.
 #[derive(Debug, Clone)]
 pub struct Job {
-    pub front: PathBuf,
-    pub back: PathBuf,
-    pub output: PathBuf,
+    pub front: Input,
+    pub back: Input,
     pub view: View,
     /// Output size; both sides must be even.
     pub size: (usize, usize),
-    pub codec: Codec,
-    pub crf: u8,
-    pub preset: String,
     pub match_exposure: bool,
     /// Steadies the view; `view.rotation` is then relative to the steadied one.
     pub track: Option<Track>,
+    /// First frame to use.
+    pub first: u64,
     /// Stop after this many frames.
     pub limit: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Encoding {
+    pub codec: Codec,
+    pub crf: u8,
+    pub preset: String,
+}
+
+/// Where a finished video goes.
+pub enum Output {
+    File(PathBuf),
+    /// Written strictly from start to end.
+    Stream(Box<dyn Write + Send>),
 }
 
 fn ffmpeg(program: &str) -> Command {
@@ -57,23 +91,16 @@ fn ffmpeg(program: &str) -> Command {
     c
 }
 
-/// Paths are passed as `file:` URLs so that odd names can't act as options or protocols.
-fn file_arg(path: &Path) -> std::ffi::OsString {
-    let mut s = std::ffi::OsString::from("file:");
-    s.push(path);
-    s
-}
-
 fn start(mut c: Command) -> Result<Child> {
     let name = c.get_program().to_string_lossy().into_owned();
     c.spawn().map_err(|e| Error::Ffmpeg(format!("can't start {name}: {e}")))
 }
 
-pub fn probe(path: &Path) -> Result<VideoInfo> {
+pub fn probe(input: &Input) -> Result<VideoInfo> {
     let mut c = ffmpeg("ffprobe");
     c.args(["-select_streams", "v:0", "-of", "default=nw=1"])
         .args(["-show_entries", "stream=width,height,r_frame_rate,nb_frames"])
-        .arg(file_arg(path))
+        .arg(&input.0)
         .stdout(Stdio::piped());
     let out = start(c)?.wait_with_output()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -85,8 +112,18 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
         (true, Some(width), Some(height), Some(fps)) => {
             Ok(VideoInfo { width, height, fps, frames: num("nb_frames").map(|n| n as u64) })
         }
-        _ => Err(Error::Ffmpeg(format!("no readable video in {}", path.display()))),
+        _ => Err(Error::Ffmpeg("a recording has no readable video".into())),
     }
+}
+
+/// Checks that two recordings belong together and returns their format.
+fn probe_pair(front: &Input, back: &Input) -> Result<VideoInfo> {
+    let (mut info, other) = (probe(front)?, probe(back)?);
+    if (info.width, info.height, &info.fps) != (other.width, other.height, &other.fps) {
+        return Err(Error::Unsupported("the two recordings have different formats".into()));
+    }
+    info.frames = info.frames.zip(other.frames).map(|(a, b)| a.min(b));
+    Ok(info)
 }
 
 type Frame = [Plane; 3];
@@ -99,12 +136,18 @@ fn plane_sizes((w, h): (usize, usize)) -> [(usize, usize); 3] {
 
 /// Decodes on its own thread, a few frames ahead.
 fn decode(
-    path: &Path,
-    size: (usize, usize),
+    input: &Input,
+    info: &VideoInfo,
+    first: u64,
     limit: Option<u64>,
 ) -> Result<Receiver<Result<Frame>>> {
     let mut c = ffmpeg("ffmpeg");
-    c.arg("-i").arg(file_arg(path));
+    if first > 0 {
+        // Aim between two frames, so that rounding can't pick the wrong one.
+        let at = (first as f64 - 0.5) * frame_seconds(&info.fps)?;
+        c.args(["-ss", &format!("{at:.6}")]);
+    }
+    c.arg("-i").arg(&input.0);
     // The camera records full-range 4:2:0; keep it untouched.
     c.args(["-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "yuvj420p"])
         .stdout(Stdio::piped());
@@ -114,6 +157,7 @@ fn decode(
     c.args(["-f", "rawvideo", "pipe:1"]);
     let mut child = start(c)?;
     let mut pipe = child.stdout.take().expect("stdout is piped");
+    let size = (info.width, info.height);
     let (tx, rx) = sync_channel(3);
     thread::spawn(move || {
         loop {
@@ -136,35 +180,8 @@ fn decode(
     Ok(rx)
 }
 
-fn encode(job: &Job, fps: &str) -> Result<Child> {
-    let mut c = ffmpeg("ffmpeg");
-    c.args(["-y", "-f", "rawvideo", "-pix_fmt", "yuvj420p", "-framerate", fps]).args([
-        "-video_size",
-        &format!("{}x{}", job.size.0, job.size.1),
-        "-i",
-        "pipe:0",
-    ]);
-    c.arg("-i").arg(file_arg(&job.front));
-    c.args(["-map", "0:v:0", "-map", "1:a:0?", "-shortest"]);
-    // Location, time and camera details stay behind.
-    c.args(["-map_metadata", "-1", "-map_chapters", "-1", "-c:a", "copy"]);
-    // Players handle limited range more reliably.
-    c.args(["-vf", "scale=in_range=full:out_range=limited,format=yuv420p"]);
-    c.args(["-color_range", "tv", "-colorspace", "bt709"]);
-    c.args(["-color_primaries", "bt709", "-color_trc", "bt709"]);
-    match job.codec {
-        Codec::H264 => c.args(["-c:v", "libx264"]),
-        Codec::H265 => {
-            c.args(["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", "log-level=error"])
-        }
-    };
-    c.args(["-crf", &job.crf.to_string(), "-preset", &job.preset, "-f", "mp4"]);
-    c.arg(file_arg(&job.output)).stdin(Stdio::piped());
-    start(c)
-}
-
 /// Turns a frame rate like `30000/1001` into the length of a frame.
-fn frame_seconds(fps: &str) -> Result<f64> {
+pub fn frame_seconds(fps: &str) -> Result<f64> {
     let (a, b) = fps.split_once('/').unwrap_or((fps, "1"));
     match (a.parse::<f64>(), b.parse::<f64>()) {
         (Ok(a), Ok(b)) if a > 0. && b > 0. => Ok(b / a),
@@ -172,72 +189,232 @@ fn frame_seconds(fps: &str) -> Result<f64> {
     }
 }
 
-/// Stitches a whole recording. `progress` receives (frames done, total if known).
+/// Produces stitched frames one after another.
+struct Stitcher<'a> {
+    job: &'a Job,
+    cal: &'a Calibration,
+    info: VideoInfo,
+    seconds_per_frame: f64,
+    maps: Option<[StitchMap; 2]>,
+    exposure: Option<ExposureMatcher>,
+    front: Receiver<Result<Frame>>,
+    back: Receiver<Result<Frame>>,
+    done: u64,
+}
+
+impl<'a> Stitcher<'a> {
+    fn new(job: &'a Job, cal: &'a Calibration) -> Result<Self> {
+        if job.size.0 == 0 || job.size.1 == 0 || job.size.0 % 2 != 0 || job.size.1 % 2 != 0 {
+            return Err(Error::Unsupported("the output size must be even".into()));
+        }
+        let info = probe_pair(&job.front, &job.back)?;
+        let src = (info.width, info.height);
+        Ok(Self {
+            seconds_per_frame: frame_seconds(&info.fps)?,
+            maps: None,
+            exposure: job.match_exposure.then(|| ExposureMatcher::new(cal, src)),
+            front: decode(&job.front, &info, job.first, job.limit)?,
+            back: decode(&job.back, &info, job.first, job.limit)?,
+            done: 0,
+            job,
+            cal,
+            info,
+        })
+    }
+
+    fn total(&self) -> Option<u64> {
+        let left = self.info.frames.map(|n| n.saturating_sub(self.job.first));
+        match (left, self.job.limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<Frame>> {
+        if self.job.limit.is_some_and(|n| self.done >= n) {
+            return Ok(None);
+        }
+        let (Ok(f), Ok(b)) = (self.front.recv(), self.back.recv()) else { return Ok(None) };
+        let (f, b) = (f?, b?);
+        if self.job.track.is_some() || self.maps.is_none() {
+            let mut view = self.job.view;
+            if let Some(track) = &self.job.track {
+                let time = (self.job.first + self.done) as f64 * self.seconds_per_frame;
+                view.rotation = track.rotation(time).mul(&view.rotation);
+            }
+            let src = (self.info.width, self.info.height);
+            let (out, planes) = (plane_sizes(self.job.size), plane_sizes(src));
+            self.maps =
+                Some([0, 1].map(|i| {
+                    StitchMap::new(self.cal, &view, self.job.size, src, out[i], planes[i])
+                }));
+        }
+        let [luma, chroma] = self.maps.as_ref().expect("made above");
+        let light = self.exposure.as_mut().map(|e| e.update(&f[0], &b[0])).unwrap_or_default();
+        self.done += 1;
+        Ok(Some([
+            luma.render(&f[0], &b[0], &light, PlaneKind::Luma),
+            chroma.render(&f[1], &b[1], &light, PlaneKind::Chroma),
+            chroma.render(&f[2], &b[2], &light, PlaneKind::Chroma),
+        ]))
+    }
+}
+
+/// FFmpeg reading raw stitched frames from its standard input.
+fn raw_input(size: (usize, usize), fps: &str) -> Command {
+    let mut c = ffmpeg("ffmpeg");
+    c.args(["-y", "-f", "rawvideo", "-pix_fmt", "yuvj420p", "-framerate", fps])
+        .args(["-video_size", &format!("{}x{}", size.0, size.1), "-i", "pipe:0"])
+        .stdin(Stdio::piped());
+    c
+}
+
+fn send(frame: &Frame, sink: &mut impl Write) -> Result<()> {
+    frame
+        .iter()
+        .try_for_each(|p| sink.write_all(&p.data))
+        .map_err(|_| Error::Ffmpeg("the export was stopped".into()))
+}
+
+fn encoder(job: &Job, how: &Encoding, info: &VideoInfo) -> Result<Command> {
+    let mut c = raw_input(job.size, &info.fps);
+    let seconds = frame_seconds(&info.fps)?;
+    if job.first > 0 {
+        c.args(["-ss", &format!("{:.6}", job.first as f64 * seconds)]);
+    }
+    c.arg("-i").arg(&job.front.0);
+    c.args(["-map", "0:v:0", "-map", "1:a:0?", "-shortest"]);
+    // Location, time and camera details stay behind.
+    c.args(["-map_metadata", "-1", "-map_chapters", "-1", "-c:a", "copy"]);
+    // Players handle limited range more reliably.
+    c.args(["-vf", "scale=in_range=full:out_range=limited,format=yuv420p"]);
+    c.args(["-color_range", "tv", "-colorspace", "bt709"]);
+    c.args(["-color_primaries", "bt709", "-color_trc", "bt709"]);
+    match how.codec {
+        Codec::H264 => c.args(["-c:v", "libx264"]),
+        Codec::H265 => {
+            c.args(["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", "log-level=error"])
+        }
+    };
+    c.args(["-crf", &how.crf.to_string(), "-preset", &how.preset]);
+    Ok(c)
+}
+
+/// Stitches a recording. `progress` receives (frames done, total if known) and
+/// returns whether to go on.
 pub fn stitch(
     job: &Job,
+    how: &Encoding,
     cal: &Calibration,
-    mut progress: impl FnMut(u64, Option<u64>),
+    output: Output,
+    mut progress: impl FnMut(u64, Option<u64>) -> bool,
 ) -> Result<u64> {
-    if job.size.0 == 0 || job.size.1 == 0 || job.size.0 % 2 != 0 || job.size.1 % 2 != 0 {
-        return Err(Error::Unsupported("the output size must be even".into()));
-    }
-    let (info, back) = (probe(&job.front)?, probe(&job.back)?);
-    if (info.width, info.height, &info.fps) != (back.width, back.height, &back.fps) {
-        return Err(Error::Unsupported("the two recordings have different formats".into()));
-    }
-    let src = (info.width, info.height);
-    let (out_planes, src_planes) = (plane_sizes(job.size), plane_sizes(src));
-    let map = |i: usize, view: &View| {
-        StitchMap::new(cal, view, job.size, src, out_planes[i], src_planes[i])
+    let mut frames = Stitcher::new(job, cal)?;
+    let total = frames.total();
+    let is_360 = job.view.projection == Projection::Equirectangular;
+    let mut c = encoder(job, how, &frames.info)?;
+    let (mut child, writer, path) = match output {
+        Output::File(path) => {
+            c.args(["-f", "mp4"]).arg(Input::file(&path).0);
+            (start(c)?, None, Some(path))
+        }
+        Output::Stream(out) => {
+            c.args(["-movflags", "+empty_moov+default_base_moof+negative_cts_offsets"])
+                .args(["-frag_duration", "1000000", "-f", "mp4", "pipe:1"])
+                .stdout(Stdio::piped());
+            let mut child = start(c)?;
+            let pipe = child.stdout.take().expect("stdout is piped");
+            (child, Some(thread::spawn(move || forward(pipe, out, is_360))), None)
+        }
     };
-    let mut maps = [map(0, &job.view), map(1, &job.view)];
-    let seconds_per_frame = frame_seconds(&info.fps)?;
-    let mut exposure = job.match_exposure.then(|| ExposureMatcher::new(cal, src));
-    let total = match (info.frames, back.frames) {
-        (Some(a), Some(b)) => Some(a.min(b).min(job.limit.unwrap_or(u64::MAX))),
-        _ => job.limit,
-    };
-
-    let (front_rx, back_rx) =
-        (decode(&job.front, src, job.limit)?, decode(&job.back, src, job.limit)?);
-    let mut encoder = encode(job, &info.fps)?;
-    let mut sink = encoder.stdin.take().expect("stdin is piped");
-    let mut done = 0;
+    let mut sink = child.stdin.take().expect("stdin is piped");
     let result = (|| -> Result<()> {
-        while job.limit.is_none_or(|n| done < n) {
-            let (Ok(f), Ok(b)) = (front_rx.recv(), back_rx.recv()) else { break };
-            let (f, b) = (f?, b?);
-            let light = exposure.as_mut().map(|e| e.update(&f[0], &b[0])).unwrap_or_default();
-            if let Some(track) = &job.track {
-                let steady = track.rotation(done as f64 * seconds_per_frame);
-                let view = View { rotation: steady.mul(&job.view.rotation), ..job.view };
-                maps = [map(0, &view), map(1, &view)];
+        while let Some(frame) = frames.next()? {
+            send(&frame, &mut sink)?;
+            if !progress(frames.done, total) {
+                return Err(Error::Ffmpeg("the export was stopped".into()));
             }
-            let [luma, chroma] = &maps;
-            for i in 0..3 {
-                let (map, kind) =
-                    if i == 0 { (luma, PlaneKind::Luma) } else { (chroma, PlaneKind::Chroma) };
-                let plane = map.render(&f[i], &b[i], &light, kind);
-                sink.write_all(&plane.data)
-                    .map_err(|_| Error::Ffmpeg("the encoder stopped early".into()))?;
-            }
-            done += 1;
-            progress(done, total);
+        }
+        if frames.done == 0 {
+            return Err(Error::Ffmpeg("the recordings contain no frames".into()));
         }
         Ok(())
     })();
+    if result.is_err() {
+        // Without this, FFmpeg would complete the file as if nothing happened.
+        let _ = child.kill();
+    }
     drop(sink);
-    let status = encoder.wait()?;
+    let status = child.wait()?;
+    let written = writer.map(|w| {
+        w.join().unwrap_or_else(|_| Err(Error::Ffmpeg("writing the export failed".into())))
+    });
     result?;
     if !status.success() {
         return Err(Error::Ffmpeg("encoding failed".into()));
     }
-    if done == 0 {
-        return Err(Error::Ffmpeg("the recordings contain no frames".into()));
+    written.transpose()?;
+    if let (Some(path), true) = (path, is_360) {
+        spherical::tag_file(&mut std::fs::OpenOptions::new().read(true).write(true).open(path)?)?;
     }
-    if job.view.projection == Projection::Equirectangular {
-        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&job.output)?;
-        spherical::tag_file(&mut file)?;
+    Ok(frames.done)
+}
+
+/// Rewrites the encoder's fragments and passes them on.
+fn forward(mut pipe: impl Read, mut out: Box<dyn Write + Send>, is_360: bool) -> Result<()> {
+    let mut mux = StreamMuxer::new(is_360);
+    let mut buffer = vec![0; 1 << 18];
+    loop {
+        let n = pipe.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&mux.feed(&buffer[..n])?)?;
     }
-    Ok(done)
+    out.write_all(&mux.finish()?)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Renders the first frame of a job as a JPEG image.
+pub fn still(job: &Job, cal: &Calibration) -> Result<Vec<u8>> {
+    let job = Job { limit: Some(1), ..job.clone() };
+    let frame = Stitcher::new(&job, cal)?
+        .next()?
+        .ok_or_else(|| Error::Ffmpeg("there is no frame at this point".into()))?;
+    let mut c = raw_input(job.size, "1");
+    c.args(["-frames:v", "1", "-q:v", "2", "-f", "mjpeg", "pipe:1"]).stdout(Stdio::piped());
+    let mut child = start(c)?;
+    let mut sink = child.stdin.take().expect("stdin is piped");
+    let feed = thread::spawn(move || send(&frame, &mut sink));
+    let out = child.wait_with_output()?;
+    let _ = feed.join();
+    if out.status.success() && !out.stdout.is_empty() {
+        Ok(out.stdout)
+    } else {
+        Err(Error::Ffmpeg("making the image failed".into()))
+    }
+}
+
+/// Measures the seam correction from frames spread over a recording.
+pub fn measure_seam(front: &Input, back: &Input, cal: &Calibration) -> Result<Option<SeamFit>> {
+    const FRAMES: u64 = 8;
+    let info = probe_pair(front, back)?;
+    let total = info.frames.unwrap_or(1).max(1);
+    let count = FRAMES.min(total);
+    // All at once, as most of the time goes into starting and seeking.
+    let started = (0..count)
+        .map(|i| {
+            let at = (2 * i + 1) * total / (2 * count);
+            Ok((decode(front, &info, at, Some(1))?, decode(back, &info, at, Some(1))?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut pairs = Vec::new();
+    for (f, b) in started {
+        if let (Ok(f), Ok(b)) = (f.recv(), b.recv()) {
+            let ([f, ..], [b, ..]) = (f?, b?);
+            pairs.push((f, b));
+        }
+    }
+    Ok(seam::measure(cal, &pairs))
 }

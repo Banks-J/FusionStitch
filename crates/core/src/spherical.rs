@@ -4,7 +4,7 @@
 //! <https://github.com/google/spatial-media/tree/master/docs>
 
 use crate::{
-    mp4::{self, boxes, BoxRef},
+    mp4::{self, boxes, make_box, BoxRef},
     Error, Result,
 };
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -26,14 +26,6 @@ const V1_XML: &str = concat!(
 
 /// Length of the fixed fields in a video sample entry, before its child boxes.
 const VISUAL_ENTRY: usize = 78;
-
-fn make_box(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
-    let len = 8 + parts.iter().map(|p| p.len()).sum::<usize>();
-    let mut out = (len as u32).to_be_bytes().to_vec();
-    out.extend(kind);
-    parts.iter().for_each(|p| out.extend(*p));
-    out
-}
 
 fn v2_boxes() -> Vec<u8> {
     let version = [0u8; 4];

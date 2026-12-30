@@ -9,7 +9,8 @@ use fusionstitch_core::{
     calib::Calibration,
     geom::{Mat3, Projection},
     lens::Lens,
-    stitch::{Brightness, PlaneKind, StitchMap, View},
+    seam,
+    stitch::{Brightness, Plane, PlaneKind, StitchMap, View},
 };
 
 #[test]
@@ -71,4 +72,42 @@ fn rejects_unusable_calibration() {
     assert!(Calibration::from_gpmf(&gpmf([1100., -900., 0., 0.])).is_err());
     assert!(Calibration::from_gpmf(&gpmf([f64::NAN, 0., 0., 0.])).is_err());
     assert!(Calibration::from_gpmf(&[]).is_err());
+}
+
+#[test]
+fn measures_seam_correction() {
+    // The real lens is turned slightly from where the calibration says.
+    let factory = calibration();
+    let truth = Calibration { back_adjust_deg: [0.6, -0.3, 0.4], ..factory.clone() };
+    let (w, h) = (1352, 1312);
+    let shoot = |lens: &Lens| {
+        let mut p = Plane::new(w, h, 0);
+        for y in 0..h {
+            for x in 0..w {
+                if let Some(d) = lens.unproject(x as f64 + 0.5, y as f64 + 0.5) {
+                    p.data[y * w + x] = busy_scene(d);
+                }
+            }
+        }
+        p
+    };
+    let pair = (shoot(&Lens::front(&truth, w, h)), shoot(&Lens::back(&truth, w, h)));
+    let fit = seam::measure(&factory, &[pair]).unwrap();
+    for (got, want) in fit.adjust_deg.iter().zip(truth.back_adjust_deg) {
+        assert!((got - want).abs() < 0.05, "{fit:?}");
+    }
+    let flat = (Plane::new(w, h, 100), Plane::new(w, h, 100));
+    assert_eq!(seam::measure(&factory, &[flat]), None);
+}
+
+/// Irregular detail at the scale of a few degrees.
+fn busy_scene(d: [f64; 3]) -> u8 {
+    let mut v = 128.;
+    for i in 1..14 {
+        let k = i as f64;
+        let turn = Mat3::from_view(k * 77., k * 31., k * 53.);
+        let p = turn.apply(d);
+        v += 16. * (p[0] * (25. + 7. * k) + k).sin() * (p[1] * (18. + 5. * k)).cos();
+    }
+    v.clamp(0., 255.) as u8
 }

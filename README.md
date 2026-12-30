@@ -3,45 +3,46 @@
 A free, open source replacement for GoPro Fusion Studio: it turns the front and
 back recordings of a GoPro Fusion into 360° or ordinary flat video.
 
-> **Early development.** There is no release yet. Stitching and stabilisation work
-> from the command line; the web interface comes next.
+> **Early version.** It works on 5.2K, 30 frames per second footage from one
+> camera. Other modes are untested, so reports are welcome.
 
-## Planned
+## Use
 
-- A web interface, served by one container for Docker and Podman
-- 360° export with the metadata players need to recognise it
-- Flat video export with stabilisation and a camera direction you choose
-- Exports done on the CPU, so it behaves the same on every machine
-- Photos, later
+Start the container with the command from the latest release, then open
+<http://localhost:8080>. Firefox and Chromium-based browsers work.
 
-## What works now
+1. Drop in the front and back recordings, or the whole folder. Include the `.LRV`
+   files for a smoother preview.
+2. Choose 360 or flat video, the direction to face, and how steady it should be.
+3. Export. The video arrives as a download, with 360 metadata where it applies.
 
-| Command | What it does |
-| --- | --- |
-| `fusionstitch scan FOLDER` | Lists clips and checks that both lenses are there |
-| `fusionstitch stitch FRONT BACK -o OUT.mp4` | Makes a 360 video |
-| `fusionstitch stitch FRONT BACK -o OUT.mp4 --flat 100 --yaw 180` | Makes a flat video, here facing backwards |
-| Add `--stabilize` to either | Steadies the view and levels the horizon |
-| `fusionstitch calibration FILE` | Shows the lens calibration in an original recording |
-| `fusionstitch tag360 FILE` | Marks an equirectangular MP4 as 360 video (changes the file) |
+Recordings are read from your computer as needed. FusionStitch writes nothing to
+disk itself; only your browser saves the finished video. Location and time are
+left out of it.
 
-Stitching needs FFmpeg, which the container image includes. `fusionstitch stitch
---help` lists all options.
+Some cutting tools remove the lens calibration from recordings. The page then
+asks for any uncut recording from the same camera.
 
-Some cutting tools remove the lens calibration from recordings. For those clips,
-add `--calibration ORIGINAL.MP4` with any uncut recording from the same camera.
+## Not there yet
 
-## Container image
+- Trimming, keyframes, and saving settings
+- Joining the chapters of long recordings
+- Use from another computer, which needs a login
+- Photos, spatial audio, rolling shutter correction, and alignment of objects
+  close to the seam
 
-Releases will include a ready-made image, with the pull command in the release
-notes. To build it yourself, run this in a clone (Podman works too):
+## Build it yourself
 
 ```
 docker build -t fusionstitch .
-docker run --rm --network none -v /path/to/footage:/footage:ro fusionstitch scan /footage
+docker run --rm --read-only --tmpfs /tmp --cap-drop ALL -p 127.0.0.1:8080:8080 fusionstitch
 ```
 
-Without a container: `cargo build --release` with a current stable Rust.
+Podman works too. Without a container, install FFmpeg, run `cargo build
+--release` with a current stable Rust, then `target/release/fusionstitch serve`.
+
+There is also a command line: `fusionstitch stitch FRONT BACK -o OUT.mp4`. See
+`fusionstitch --help`.
 
 ## Documentation
 

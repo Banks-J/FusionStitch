@@ -8,7 +8,7 @@ use fusionstitch_core::{
     motion::{self, Motion, Stabilization, Track},
     spherical,
     stitch::View,
-    video::{self, Job},
+    video::{self, Encoding, Input, Job, Output},
 };
 use std::{
     error::Error,
@@ -28,6 +28,12 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Start the web interface
+    Serve {
+        /// Address to listen on. There is no login, so keep it local
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: std::net::SocketAddr,
+    },
     /// List the clips in a folder and check that both lenses are there
     Scan { folder: PathBuf },
     /// Show the lens calibration stored in an original recording
@@ -108,7 +114,8 @@ struct StitchArgs {
     /// Width of the blend between the lenses, in degrees
     #[arg(long, default_value_t = 5.)]
     feather: f64,
-    /// Fine-tune the back lens: yaw,pitch,roll in degrees
+    /// Direction correction for the back lens, as yaw,pitch,roll in degrees.
+    /// Measured automatically if left out; 0,0,0 turns it off
     #[arg(long, allow_hyphen_values = true, value_parser = three_angles)]
     back_adjust: Option<[f64; 3]>,
     /// Keep the brightness of each lens as recorded
@@ -147,6 +154,7 @@ fn main() {
 
 fn run(command: Command) -> Result<(), Box<dyn Error>> {
     match command {
+        Command::Serve { listen } => fusionstitch_web::serve(listen)?,
         Command::Scan { folder } => {
             for clip in clips::scan(&folder)? {
                 let state = if clip.is_complete() {
@@ -185,8 +193,15 @@ fn stitch(a: StitchArgs) -> Result<(), Box<dyn Error>> {
     let mut cal = Calibration::read(&mut File::open(source)?).map_err(|e| {
         format!("{e}\nUse --calibration with an original recording from the same camera.")
     })?;
+    let (front, back) = (Input::file(&a.front), Input::file(&a.back));
     if let Some(angles) = a.back_adjust {
         cal.back_adjust_deg = angles;
+    } else if let Some(fit) = video::measure_seam(&front, &back, &cal)? {
+        cal.back_adjust_deg = fit.adjust_deg;
+        let [yaw, pitch, roll] = fit.adjust_deg;
+        eprintln!("seam: measured --back-adjust={yaw:.2},{pitch:.2},{roll:.2}");
+    } else {
+        eprintln!("seam: too little detail to measure, using the factory calibration");
     }
     let width = a.width.unwrap_or(if a.flat.is_some() { 1920 } else { 3840 });
     let (projection, height) = match a.flat {
@@ -218,30 +233,33 @@ fn stitch(a: StitchArgs) -> Result<(), Box<dyn Error>> {
         None
     };
     let job = Job {
-        front: a.front,
-        back: a.back,
-        output,
+        front,
+        back,
         view: View {
             projection,
             rotation: Mat3::from_view(a.yaw, a.pitch, a.roll),
             feather_deg: a.feather,
         },
         size: (width, height),
+        match_exposure: !a.no_exposure_match,
+        track,
+        first: 0,
+        limit: a.frames,
+    };
+    let encoding = Encoding {
         codec: match a.codec {
             Codec::H264 => video::Codec::H264,
             Codec::H265 => video::Codec::H265,
         },
         crf: a.crf,
         preset: a.preset,
-        match_exposure: !a.no_exposure_match,
-        track,
-        limit: a.frames,
     };
     let start = Instant::now();
-    let done = video::stitch(&job, &cal, |n, total| {
+    let done = video::stitch(&job, &encoding, &cal, Output::File(output), |n, total| {
         let of = total.map_or(String::new(), |t| format!("/{t}"));
         eprint!("\rframe {n}{of}");
         let _ = std::io::stderr().flush();
+        true
     })?;
     let secs = start.elapsed().as_secs_f64();
     eprintln!("\r{done} frames in {secs:.1} s ({:.1} per second)", done as f64 / secs);

@@ -38,7 +38,7 @@ impl Motion {
         let (moov, _) = mp4::read_moov(file)?;
         let samples = mp4::samples(&moov, b"gpmd")?
             .ok_or_else(|| Error::Gpmf("the recording has no motion data".into()))?;
-        let video_start = mp4::video_start(&moov)?;
+        let video_start = mp4::video_timing(&moov)?.0;
         let mut payloads = Vec::new();
         for s in samples {
             let mut data = vec![0; s.size as usize];
@@ -240,12 +240,13 @@ impl Track {
         Self { start, camera, view, offset: options.sync_offset - PICTURE_DELAY }
     }
 
-    /// Rotation from the steadied view to the front lens at a time in the video.
-    pub fn rotation(&self, time: f64) -> Mat3 {
-        let at =
-            ((time + self.offset - self.start) * RATE).clamp(0., (self.camera.len() - 1) as f64);
+    /// Orientation of the camera and of the steadied view, both relative to the
+    /// world, at a time in the video.
+    pub fn pose(&self, time: f64) -> (Mat3, Mat3) {
+        let last = self.camera.len() - 1;
+        let at = ((time + self.offset - self.start) * RATE).clamp(0., last as f64);
         let (i, t) = (at as usize, at.fract());
-        let j = (i + 1).min(self.camera.len() - 1);
+        let j = (i + 1).min(last);
         let mix = |list: &[Mat3]| {
             let blend = |c: usize| -> Vec3 {
                 let (a, b) = (list[i].column(c), list[j].column(c));
@@ -253,7 +254,13 @@ impl Track {
             };
             Mat3::looking(blend(2), blend(1))
         };
-        mix(&self.camera).transpose().mul(&mix(&self.view))
+        (mix(&self.camera), mix(&self.view))
+    }
+
+    /// Rotation from the steadied view to the front lens at a time in the video.
+    pub fn rotation(&self, time: f64) -> Mat3 {
+        let (camera, view) = self.pose(time);
+        camera.transpose().mul(&view)
     }
 }
 

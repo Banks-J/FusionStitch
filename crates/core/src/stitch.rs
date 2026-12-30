@@ -214,10 +214,10 @@ impl StitchMap {
                     if e.reach > 0. { (light.at(e.sector, e.reach) / 2.).exp() } else { far };
                 let mut v = 0.;
                 if w > 0. {
-                    v += w * adjust(bicubic(front, e.front), gain.recip(), kind);
+                    v += w * adjust(sample(front, e.front), gain.recip(), kind);
                 }
                 if w < 1. {
-                    v += (1. - w) * adjust(bicubic(back, e.back), gain, kind);
+                    v += (1. - w) * adjust(sample(back, e.back), gain, kind);
                 }
                 row[x] = v.round().clamp(0., 255.) as u8;
             });
@@ -238,7 +238,7 @@ fn smoothstep(t: f64) -> f32 {
 }
 
 /// Catmull-Rom sampling; pixels past the edge repeat the edge.
-fn bicubic(p: &Plane, [x, y]: [f32; 2]) -> f32 {
+pub fn sample(p: &Plane, [x, y]: [f32; 2]) -> f32 {
     let (fx, fy) = (x.floor(), y.floor());
     let (wx, wy) = (cubic(x - fx), cubic(y - fy));
     let (ix, iy) = (fx as isize, fy as isize);

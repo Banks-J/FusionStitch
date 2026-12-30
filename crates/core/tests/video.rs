@@ -9,7 +9,7 @@ use fusionstitch_core::{
     geom::Projection,
     lens::Lens,
     stitch::{Plane, View},
-    video::{self, Codec, Job},
+    video::{self, Codec, Encoding, Input, Job, Output},
 };
 use std::{
     io::Write,
@@ -40,6 +40,29 @@ fn record(path: &Path, image: &Plane, gain: f64) {
     assert!(ff.wait().unwrap().success());
 }
 
+fn encoding() -> Encoding {
+    Encoding { codec: Codec::H264, crf: 4, preset: "ultrafast".into() }
+}
+
+fn job(paths: &[std::path::PathBuf; 3], size: (usize, usize)) -> Job {
+    Job {
+        front: Input::file(&paths[0]),
+        back: Input::file(&paths[1]),
+        view: View::default(),
+        size,
+        match_exposure: true,
+        track: None,
+        first: 0,
+        limit: None,
+    }
+}
+
+fn decoded(path: &Path) -> Vec<u8> {
+    let args = ["-vf", "scale=out_range=full", "-pix_fmt", "yuvj420p", "-f", "rawvideo", "-"];
+    let out = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(path).args(args).output();
+    out.unwrap().stdout
+}
+
 #[test]
 #[ignore = "needs FFmpeg"]
 fn stitches_and_matches_exposure() {
@@ -52,31 +75,29 @@ fn stitches_and_matches_exposure() {
     record(&paths[0], &photograph(&Lens::front(&cal, w, h), w, h), 1.4);
     record(&paths[1], &photograph(&Lens::back(&cal, w, h), w, h), 1. / 1.4);
     let size = (800, 400);
-    let job = Job {
-        front: paths[0].clone(),
-        back: paths[1].clone(),
-        output: paths[2].clone(),
-        view: View::default(),
-        size,
-        codec: Codec::H264,
-        crf: 4,
-        preset: "ultrafast".into(),
-        match_exposure: true,
-        track: None,
-        limit: None,
-    };
-    assert_eq!(video::stitch(&job, &cal, |_, _| ()).unwrap(), FRAMES as u64);
-    let info = video::probe(&paths[2]).unwrap();
+    let job = job(&paths, size);
+    let to_file = Output::File(paths[2].clone());
+    let done = video::stitch(&job, &encoding(), &cal, to_file, |_, _| true).unwrap();
+    assert_eq!(done, FRAMES as u64);
+    let info = video::probe(&Input::file(&paths[2])).unwrap();
     assert_eq!((info.width, info.height, info.frames), (size.0, size.1, Some(FRAMES as u64)));
 
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(&paths[2])
-        .args(["-frames:v", "1", "-vf", "scale=out_range=full", "-pix_fmt", "yuvj420p"])
-        .args(["-f", "rawvideo", "-"])
-        .output()
-        .unwrap()
-        .stdout;
+    let out = decoded(&paths[2]);
+    assert_eq!(out.len(), size.0 * size.1 * 3 / 2 * FRAMES);
+
+    // The same video as a stream, starting later.
+    let streamed = dir.join("stream.mp4");
+    let sink = Output::Stream(Box::new(std::fs::File::create(&streamed).unwrap()));
+    let late = Job { first: 4, ..job.clone() };
+    assert_eq!(video::stitch(&late, &encoding(), &cal, sink, |_, _| true).unwrap(), 8);
+    let info = video::probe(&Input::file(&streamed)).unwrap();
+    assert_eq!((info.width, info.height, info.frames), (size.0, size.1, Some(8)));
+    let again = decoded(&streamed);
+    assert_eq!(again.len(), size.0 * size.1 * 3 / 2 * 8);
+    let apart = out.iter().zip(&again).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>();
+    assert!(apart / (again.len() as f64) < 0.5);
+    assert!(video::still(&late, &cal).unwrap().starts_with(&[0xff, 0xd8]));
+
     std::fs::remove_dir_all(&dir).unwrap();
     let mut total = 0.;
     for y in 0..size.1 {

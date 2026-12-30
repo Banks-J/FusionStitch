@@ -44,7 +44,15 @@ jobs:
           docker push "$IMAGE:latest"
       - name: Create the release
         run: |
-          printf 'Container image:\n\n```\ndocker pull %s:%s\n```\n\nPodman works the same way.\n' \
-            "$IMAGE" "$VERSION" > /tmp/notes.md
+          cat > /tmp/notes.md <<EOF
+          Start it with Docker or Podman (replace \`docker\` with \`podman\`), then open
+          <http://localhost:8080> in a browser on the same computer:
+
+          \`\`\`
+          docker run --rm --pull always --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -p 127.0.0.1:8080:8080 $IMAGE:latest
+          \`\`\`
+
+          To stay on this version, use \`$IMAGE:$VERSION\` instead.
+          EOF
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" \
             --notes-file /tmp/notes.md --generate-notes

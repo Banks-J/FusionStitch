@@ -58,6 +58,15 @@ pub fn find(data: &[u8], path: &[&[u8; 4]]) -> Result<Option<BoxRef>> {
     Ok(found)
 }
 
+/// Builds a box from its contents.
+pub(crate) fn make_box(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+    let len = 8 + parts.iter().map(|p| p.len()).sum::<usize>();
+    let mut out = (len as u32).to_be_bytes().to_vec();
+    out.extend(kind);
+    parts.iter().for_each(|p| out.extend(*p));
+    out
+}
+
 /// Where the `moov` box sits in a file.
 #[derive(Debug, Clone, Copy)]
 pub struct MoovPos {
@@ -143,29 +152,38 @@ pub fn samples(moov: &[u8], format: &[u8; 4]) -> Result<Option<Vec<Sample>>> {
     Ok(None)
 }
 
-/// Start of the first video track, on the same clock as [`Sample::time`].
-pub fn video_start(moov: &[u8]) -> Result<f64> {
+/// Start and length in seconds of the first video track. The start is on the
+/// same clock as [`Sample::time`].
+pub fn video_timing(moov: &[u8]) -> Result<(f64, f64)> {
     let root = find(moov, &[b"moov"])?.ok_or_else(|| Error::Mp4("no moov box".into()))?;
     for trak in boxes(moov, root.body, root.end)?.into_iter().filter(|b| &b.kind == b"trak") {
         let t = &moov[trak.start..trak.end];
         let hdlr = find(t, &[b"trak", b"mdia", b"hdlr"])?;
         if hdlr.and_then(|h| t[h.body..h.end].get(8..12)) == Some(b"vide") {
-            return track_start(moov, t);
+            let mdhd = find(t, &[b"trak", b"mdia", b"mdhd"])?
+                .ok_or_else(|| Error::Mp4("no mdhd box".into()))?;
+            let body = &t[mdhd.body..mdhd.end];
+            let ticks = if body.first() == Some(&1) {
+                Fields(body).u64(24)? as f64
+            } else {
+                Fields(body).u32(16)? as f64
+            };
+            return Ok((track_start(moov, t)?, ticks / timescale(body)?));
         }
     }
     Err(Error::Mp4("no video track".into()))
 }
 
 /// Big-endian numbers in a table, with bounds checks.
-struct Fields<'a>(&'a [u8]);
+pub(crate) struct Fields<'a>(pub &'a [u8]);
 
 impl Fields<'_> {
-    fn u32(&self, at: usize) -> Result<u32> {
+    pub fn u32(&self, at: usize) -> Result<u32> {
         let b = self.0.get(at..at + 4).ok_or_else(|| Error::Mp4("table is cut short".into()))?;
         Ok(u32::from_be_bytes(b.try_into().unwrap()))
     }
 
-    fn u64(&self, at: usize) -> Result<u64> {
+    pub fn u64(&self, at: usize) -> Result<u64> {
         Ok((self.u32(at)? as u64) << 32 | self.u32(at + 4)? as u64)
     }
 }

@@ -23,7 +23,25 @@ pub struct Hit {
     pub angle_deg: f64,
 }
 
+/// A lens in terms of an image that is one unit wide and one unit high.
+pub struct Shape {
+    pub poly: [f64; 4],
+    pub center: [f64; 2],
+    pub scale: [f64; 2],
+    pub body_to_lens: Mat3,
+}
+
 impl Lens {
+    pub fn shape(&self, w: usize, h: usize) -> Shape {
+        let relative = |v: [f64; 2]| [v[0] / w as f64, v[1] / h as f64];
+        Shape {
+            poly: self.cal.poly,
+            center: relative(self.center),
+            scale: relative(self.scale),
+            body_to_lens: self.body_to_lens,
+        }
+    }
+
     pub fn front(cal: &Calibration, w: usize, h: usize) -> Self {
         Self::new(cal, &cal.front, Mat3::IDENTITY, w, h)
     }

@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FusionStitch</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>FusionStitch</h1>
+  <span id="clip-name"></span>
+  <button id="back-to-clips" hidden>All clips</button>
+</header>
+
+<main id="start">
+  <div id="drop">
+    <p class="big">Drop your Fusion recordings here</p>
+    <p>Front and back files together, or the whole folder. Include the .LRV files for a
+    smoother preview.</p>
+    <p>
+      <label class="button">Choose files<input type="file" id="pick-files" multiple></label>
+      <label class="button">Choose folder<input type="file" id="pick-folder" webkitdirectory></label>
+    </p>
+    <p class="quiet">Recordings are read from your computer as needed. No copy is stored.</p>
+  </div>
+  <ul id="clips"></ul>
+</main>
+
+<main id="editor" hidden>
+  <section id="stage">
+    <canvas id="picture"></canvas>
+    <img id="still" alt="Frame in export quality" hidden>
+    <p id="stage-note" role="status"></p>
+    <div id="transport">
+      <button id="play" aria-label="Play">Play</button>
+      <input type="range" id="time" min="0" max="1" step="1" value="0" aria-label="Position">
+      <span id="clock">0:00 / 0:00</span>
+      <button id="mute" aria-pressed="false">Mute</button>
+      <button id="full">Full-quality frame</button>
+    </div>
+  </section>
+
+  <aside>
+    <div id="calibration" class="notice" hidden>
+      <p><b>This clip has no lens calibration.</b> Cutting tools often remove it. Choose any
+      uncut recording from the same camera; a small .LRV is enough.</p>
+      <label class="button">Choose original<input type="file" id="pick-calibration"></label>
+    </div>
+
+    <fieldset>
+      <legend>Video type</legend>
+      <div class="choice" role="radiogroup" aria-label="Video type">
+        <label><input type="radio" name="mode" value="360" checked>360</label>
+        <label><input type="radio" name="mode" value="flat">Flat</label>
+      </div>
+      <label class="only-360 check"><input type="checkbox" id="map"> Show the whole picture</label>
+      <label class="only-flat slider">Field of view
+        <input type="range" id="fov" min="40" max="140" value="100"><output></output></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Direction</legend>
+      <p class="buttons">
+        <button data-yaw="0">Front</button><button data-yaw="90">Right</button>
+        <button data-yaw="180">Behind</button><button data-yaw="-90">Left</button>
+      </p>
+      <label class="slider">Turn
+        <input type="range" id="yaw" step="0.1" min="-180" max="180" value="0"><output></output></label>
+      <label class="slider">Up / down
+        <input type="range" id="pitch" step="0.1" min="-90" max="90" value="0"><output></output></label>
+      <label class="slider">Tilt
+        <input type="range" id="roll" min="-90" max="90" value="0"><output></output></label>
+    </fieldset>
+
+    <fieldset id="steady-group">
+      <legend>Stabilisation</legend>
+      <div class="choice" role="radiogroup" aria-label="Stabilisation style">
+        <label><input type="radio" name="style" value="off">Off</label>
+        <label><input type="radio" name="style" value="natural" checked>Natural</label>
+        <label><input type="radio" name="style" value="steady">Steady</label>
+        <label><input type="radio" name="style" value="glide">Glide</label>
+      </div>
+      <details>
+        <summary>Fine-tune</summary>
+        <label class="slider">Smoothing
+          <input type="range" id="smoothness" min="0" max="8" step="0.1"><output></output></label>
+        <label class="slider">Level horizon
+          <input type="range" id="horizon" min="0" max="100"><output></output></label>
+        <label class="slider">Timing
+          <input type="range" id="sync" min="-100" max="100" value="0"><output></output></label>
+        <label class="check"><input type="checkbox" id="fixed"> Keep the starting direction</label>
+      </details>
+    </fieldset>
+
+    <fieldset>
+      <legend>Seam</legend>
+      <p id="seam-state" role="status"></p>
+      <details>
+        <summary>Adjust</summary>
+        <label class="slider">Sideways
+          <input type="range" id="seam-yaw" min="-3" max="3" step="0.02" value="0"><output></output></label>
+        <label class="slider">Up / down
+          <input type="range" id="seam-pitch" min="-3" max="3" step="0.02" value="0"><output></output></label>
+        <label class="slider">Rotation
+          <input type="range" id="seam-roll" min="-3" max="3" step="0.02" value="0"><output></output></label>
+        <button id="seam-auto">Use measured values</button>
+        <label class="slider">Blend width
+          <input type="range" id="feather" min="1" max="16" step="0.5" value="5"><output></output></label>
+      </details>
+      <label class="check"><input type="checkbox" id="exposure" checked> Match brightness of both
+      lenses <small>(seen in full-quality frames and exports)</small></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Export</legend>
+      <label class="row">Size <select id="size"></select></label>
+      <label class="row">Quality <select id="quality">
+        <option value="16">Best, large file</option>
+        <option value="19" selected>High</option>
+        <option value="23">Medium, smaller file</option>
+      </select></label>
+      <label class="row">Format <select id="format">
+        <option value="h264">H.264, plays everywhere</option>
+        <option value="h265">H.265, smaller but slower</option>
+      </select></label>
+      <label class="row">Speed <select id="preset">
+        <option value="veryfast">Faster, larger file</option>
+        <option value="medium" selected>Normal</option>
+        <option value="slow">Slower, smaller file</option>
+      </select></label>
+      <button id="export" class="primary">Export</button>
+      <div id="exporting" hidden>
+        <progress id="progress" max="1" value="0"></progress>
+        <p><span id="progress-text"></span> <button id="cancel">Stop</button></p>
+        <p class="quiet">Keep this page open until the download is complete.</p>
+      </div>
+      <p id="export-result" role="status"></p>
+    </fieldset>
+  </aside>
+</main>
+<div id="problem" class="notice" role="alert" hidden><p id="problem-text"></p><button id="problem-close">Close</button></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

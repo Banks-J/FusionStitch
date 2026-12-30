@@ -23,3 +23,16 @@ run --entrypoint sh "$image" -euc '
     echo "$info" | grep -q "nb_read_frames=30"
     echo "$codec: ok"
   done'
+
+# The web interface has to start, answer local requests only, and stop cleanly.
+id=$("${ENGINE:-docker}" run -d --rm --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --tmpfs /tmp -p 127.0.0.1:18080:8080 "$image")
+trap '"${ENGINE:-docker}" kill "$id" >/dev/null 2>&1 || true' EXIT
+for _ in $(seq 20); do
+  curl -sf -o /dev/null http://localhost:18080/ && break
+  sleep 0.5
+done
+curl -sf http://localhost:18080/ | grep -q "<title>FusionStitch</title>"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: example.org' http://localhost:18080/)" = 403 ]
+"${ENGINE:-docker}" stop -t 5 "$id" >/dev/null
+echo "web interface: ok"

@@ -13,4 +13,7 @@ COPY LICENSE /usr/share/doc/fusionstitch/LICENSE
 COPY --from=build /src/target/release/fusionstitch /usr/local/bin/
 USER 10001:10001
 WORKDIR /tmp
+EXPOSE 8080
 ENTRYPOINT ["fusionstitch"]
+# Listens on every address inside the container. Publish it on 127.0.0.1 only.
+CMD ["serve", "--listen", "0.0.0.0:8080"]
