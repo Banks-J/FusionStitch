@@ -70,6 +70,7 @@ fn router(port: u16) -> Router {
     Router::new()
         .route("/", get(|| page("text/html; charset=utf-8", include_str!("../page/index.html"))))
         .route("/app.js", get(|| page("text/javascript", include_str!("../page/app.js"))))
+        .route("/export.js", get(|| page("text/javascript", include_str!("../page/export.js"))))
         .route("/view.js", get(|| page("text/javascript", include_str!("../page/view.js"))))
         .route("/style.css", get(|| page("text/css", include_str!("../page/style.css"))))
         .route("/ws", get(connect))
@@ -78,6 +79,9 @@ fn router(port: u16) -> Router {
         .route("/s/{token}/still", post(api::still))
         .route("/s/{token}/export", post(api::prepare_export))
         .route("/s/{token}/export/{name}", get(api::download))
+        .route("/s/{token}/index/{file}/{kind}", get(api::index))
+        .route("/s/{token}/assemble", post(api::prepare_assembly))
+        .route("/s/{token}/assemble/{name}", get(api::assemble))
         .layer(middleware::from_fn(guard))
         .with_state(app)
 }

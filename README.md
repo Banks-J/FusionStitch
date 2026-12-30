@@ -14,7 +14,8 @@ Start the container with the command from the latest release, then open
 1. Drop in the front and back recordings, or the whole folder. Include the `.LRV`
    files for a smoother preview.
 2. Choose 360 or flat video, the direction to face, and how steady it should be.
-3. Export. The video arrives as a download, with 360 metadata where it applies.
+3. Export, on the graphics card for speed or on the processor for the best quality
+   for its size. The video arrives as a download, with 360 metadata where it applies.
 
 Recordings are read from your computer as needed. FusionStitch writes nothing to
 disk itself; only your browser saves the finished video. Location and time are

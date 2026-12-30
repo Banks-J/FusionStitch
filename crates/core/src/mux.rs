@@ -268,8 +268,38 @@ fn build_trak(data: &[u8], trak: BoxRef, t: &Track, movie_scale: u64) -> Result<
     let start = to_movie(t.start.unwrap_or(0));
     let total = start + to_movie(length);
 
+    let tables = index_tables(t, &data[stsd.start..stsd.end]);
+
+    // Rebuild the nested boxes from the inside out.
+    let rest = |parent: BoxRef, skip: &[&[u8; 4]]| -> Result<Vec<u8>> {
+        let kept = boxes(data, parent.body, parent.end)?;
+        let kept = kept.iter().filter(|b| !skip.contains(&&b.kind));
+        Ok(kept.flat_map(|b| data[b.start..b.end].to_vec()).collect())
+    };
+    let new_minf = make_box(b"minf", &[&rest(minf, &[b"stbl"])?, &make_box(b"stbl", &[&tables])]);
+    let new_mdhd = with_duration(&data[mdhd.start..mdhd.end], 16, length)?;
+    let new_mdia = make_box(b"mdia", &[&new_mdhd, &rest(mdia, &[b"mdhd", b"minf"])?, &new_minf]);
+    let tkhd = need(data, trak, b"tkhd")?;
+    let mut parts = with_duration(&data[tkhd.start..tkhd.end], 20, total)?;
+    if start > 0 {
+        // An empty stretch first, then the whole track.
+        let mut entries = Vec::new();
+        for (duration, from) in [(start, -1i32), (to_movie(length), 0)] {
+            entries.extend((duration as u32).to_be_bytes());
+            entries.extend(from.to_be_bytes());
+            entries.extend([0, 1, 0, 0]);
+        }
+        parts.extend(make_box(b"edts", &[&table(b"elst", 0, 2, entries)]));
+    }
+    parts.extend(rest(trak, &[b"tkhd", b"edts", b"mdia"])?);
+    parts.extend(new_mdia);
+    Ok((make_box(b"trak", &[&parts]), total))
+}
+
+/// Contents of the `stbl` box.
+fn index_tables(t: &Track, stsd: &[u8]) -> Vec<u8> {
     let pair = |(n, v): (u32, u32)| [n.to_be_bytes(), v.to_be_bytes()].concat();
-    let mut tables = data[stsd.start..stsd.end].to_vec();
+    let mut tables = stsd.to_vec();
     let times = runs(&t.durations);
     tables.extend(table(b"stts", 0, times.len(), times.iter().flat_map(|r| pair(*r)).collect()));
     if t.shifts.iter().any(|s| *s != 0) {
@@ -296,29 +326,196 @@ fn build_trak(data: &[u8], trak: BoxRef, t: &Track, movie_scale: u64) -> Result<
     tables.extend(make_box(b"stsz", &[&sizes]));
     let entries = t.chunks.iter().flat_map(|(at, _)| at.to_be_bytes()).collect();
     tables.extend(table(b"co64", 0, t.chunks.len(), entries));
+    tables
+}
 
-    // Rebuild the nested boxes from the inside out.
-    let rest = |parent: BoxRef, skip: &[&[u8; 4]]| -> Result<Vec<u8>> {
-        let kept = boxes(data, parent.body, parent.end)?;
-        let kept = kept.iter().filter(|b| !skip.contains(&&b.kind));
-        Ok(kept.flat_map(|b| data[b.start..b.end].to_vec()).collect())
-    };
-    let new_minf = make_box(b"minf", &[&rest(minf, &[b"stbl"])?, &make_box(b"stbl", &[&tables])]);
-    let new_mdhd = with_duration(&data[mdhd.start..mdhd.end], 16, length)?;
-    let new_mdia = make_box(b"mdia", &[&new_mdhd, &rest(mdia, &[b"mdhd", b"minf"])?, &new_minf]);
-    let tkhd = need(data, trak, b"tkhd")?;
-    let mut parts = with_duration(&data[tkhd.start..tkhd.end], 20, total)?;
-    if start > 0 {
-        // An empty stretch first, then the whole track.
-        let mut entries = Vec::new();
-        for (duration, from) in [(start, -1i32), (to_movie(length), 0)] {
-            entries.extend((duration as u32).to_be_bytes());
-            entries.extend(from.to_be_bytes());
-            entries.extend([0, 1, 0, 0]);
+/// What the encoder says about the video it produces.
+#[derive(Debug, Clone)]
+pub struct VideoSetup {
+    pub width: u16,
+    pub height: u16,
+    pub is_h265: bool,
+    /// Contents of the `avcC` or `hvcC` box.
+    pub codec: Vec<u8>,
+    /// Colour matrix, as numbered in the MP4 standard.
+    pub matrix: u16,
+    pub full_range: bool,
+    /// Units per second for frame durations.
+    pub scale: u32,
+}
+
+/// Sound copied from a recording: its sample entry box and units per second.
+#[derive(Debug, Clone)]
+pub struct AudioSetup {
+    pub entry: Vec<u8>,
+    pub scale: u32,
+}
+
+/// Writes an ordinary MP4 from finished packets, strictly from start to end.
+pub struct PacketMuxer {
+    video: VideoSetup,
+    audio: Option<AudioSetup>,
+    is_360: bool,
+    tracks: [Track; 2],
+    waiting: [Vec<u8>; 2],
+    counts: [u32; 2],
+    written: u64,
+}
+
+/// Packets are written out in groups of about this size.
+const GROUP: usize = 4 << 20;
+
+impl PacketMuxer {
+    pub fn new(video: VideoSetup, audio: Option<AudioSetup>, is_360: bool) -> Self {
+        Self {
+            video,
+            audio,
+            is_360,
+            tracks: Default::default(),
+            waiting: Default::default(),
+            counts: [0; 2],
+            written: 0,
         }
-        parts.extend(make_box(b"edts", &[&table(b"elst", 0, 2, entries)]));
     }
-    parts.extend(rest(trak, &[b"tkhd", b"edts", b"mdia"])?);
-    parts.extend(new_mdia);
-    Ok((make_box(b"trak", &[&parts]), total))
+
+    /// Adds a packet and returns what to send on, which is often nothing yet.
+    pub fn add(&mut self, is_audio: bool, key: bool, duration: u32, data: &[u8]) -> Vec<u8> {
+        let i = is_audio as usize;
+        if is_audio && self.audio.is_none() {
+            return Vec::new();
+        }
+        let track = &mut self.tracks[i];
+        track.sizes.push(data.len() as u32);
+        track.durations.push(duration);
+        track.shifts.push(0);
+        if key {
+            track.keys.push(track.sizes.len() as u32);
+        }
+        self.waiting[i].extend(data);
+        self.counts[i] += 1;
+        if self.waiting.iter().map(Vec::len).sum::<usize>() < GROUP {
+            return Vec::new();
+        }
+        self.write_group()
+    }
+
+    fn write_group(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.written == 0 {
+            out = make_box(b"ftyp", &[b"isom\0\0\x02\0isomiso2mp41"]);
+        }
+        let start = self.written + out.len() as u64 + 8;
+        let mut at = start;
+        for i in 0..2 {
+            if self.counts[i] > 0 {
+                self.tracks[i].chunks.push((at, self.counts[i]));
+                at += self.waiting[i].len() as u64;
+            }
+        }
+        if at > start {
+            out.extend(make_box(b"mdat", &[&self.waiting[0], &self.waiting[1]]));
+        }
+        self.waiting.iter_mut().for_each(Vec::clear);
+        self.counts = [0; 2];
+        self.written += out.len() as u64;
+        out
+    }
+
+    /// Returns the last packets and the index.
+    pub fn finish(mut self) -> Result<Vec<u8>> {
+        if self.tracks[0].sizes.is_empty() {
+            return Err(Error::Mp4("there is no video to write".into()));
+        }
+        let mut out = self.write_group();
+        const MOVIE_SCALE: u64 = 1000;
+        let mut traks = Vec::new();
+        let mut longest = 0;
+        let video_entry = self.video_entry();
+        let audio = self.audio.as_ref().map(|a| (a.entry.clone(), a.scale));
+        for (i, setup) in [Some((video_entry, self.video.scale)), audio].into_iter().enumerate() {
+            let Some((entry, scale)) = setup else { continue };
+            let track = &self.tracks[i];
+            if track.sizes.is_empty() {
+                continue;
+            }
+            let length: u64 = track.durations.iter().map(|d| *d as u64).sum();
+            let shown = (length * MOVIE_SCALE).div_ceil(scale.max(1) as u64);
+            longest = longest.max(shown);
+            traks.extend(self.trak(i, &entry, scale, length, shown)?);
+        }
+        let mut mvhd = vec![0; 100];
+        put(&mut mvhd, 12, MOVIE_SCALE)?;
+        put(&mut mvhd, 16, longest)?;
+        put(&mut mvhd, 20, 0x1_0000)?;
+        mvhd[24] = 1;
+        identity(&mut mvhd[36..72]);
+        put(&mut mvhd, 96, 3)?;
+        let moov = make_box(b"moov", &[&make_box(b"mvhd", &[&mvhd]), &traks]);
+        out.extend(if self.is_360 { spherical::tag_moov(&moov)? } else { moov });
+        Ok(out)
+    }
+
+    fn video_entry(&self) -> Vec<u8> {
+        let v = &self.video;
+        let mut fixed = vec![0; 78];
+        fixed[7] = 1;
+        fixed[24..26].copy_from_slice(&v.width.to_be_bytes());
+        fixed[26..28].copy_from_slice(&v.height.to_be_bytes());
+        fixed[28..36].copy_from_slice(&[0, 0x48, 0, 0, 0, 0x48, 0, 0]);
+        fixed[41] = 1;
+        fixed[75] = 24;
+        fixed[76..78].copy_from_slice(&[0xff, 0xff]);
+        let (name, setup) = if v.is_h265 { (b"hvc1", b"hvcC") } else { (b"avc1", b"avcC") };
+        let mut colour = b"nclx\0\x01\0\x01".to_vec();
+        colour.extend(v.matrix.to_be_bytes());
+        colour.push(if v.full_range { 0x80 } else { 0 });
+        make_box(name, &[&fixed, &make_box(setup, &[&v.codec]), &make_box(b"colr", &[&colour])])
+    }
+
+    fn trak(&self, i: usize, entry: &[u8], scale: u32, length: u64, shown: u64) -> Result<Vec<u8>> {
+        let is_audio = i == 1;
+        let mut tkhd = vec![0; 84];
+        tkhd[3] = 3; // enabled, part of the movie
+        put(&mut tkhd, 12, i as u64 + 1)?;
+        put(&mut tkhd, 20, shown)?;
+        identity(&mut tkhd[40..76]);
+        if is_audio {
+            tkhd[36] = 1;
+        } else {
+            tkhd[76..78].copy_from_slice(&self.video.width.to_be_bytes());
+            tkhd[80..82].copy_from_slice(&self.video.height.to_be_bytes());
+        }
+        let mut mdhd = vec![0; 24];
+        put(&mut mdhd, 12, scale as u64)?;
+        put(&mut mdhd, 16, length)?;
+        mdhd[20..22].copy_from_slice(&[0x55, 0xc4]); // no language
+        let mut hdlr = vec![0; 25];
+        hdlr[8..12].copy_from_slice(if is_audio { b"soun" } else { b"vide" });
+        let head = if is_audio {
+            make_box(b"smhd", &[&[0; 8]])
+        } else {
+            make_box(b"vmhd", &[&[0, 0, 0, 1], &[0; 8]])
+        };
+        // The media is in this same file.
+        let dref = table(b"dref", 0, 1, make_box(b"url ", &[&[0, 0, 0, 1]]));
+        let stbl = index_tables(&self.tracks[i], &table(b"stsd", 0, 1, entry.to_vec()));
+        let minf =
+            make_box(b"minf", &[&head, &make_box(b"dinf", &[&dref]), &make_box(b"stbl", &[&stbl])]);
+        let mdia =
+            make_box(b"mdia", &[&make_box(b"mdhd", &[&mdhd]), &make_box(b"hdlr", &[&hdlr]), &minf]);
+        Ok(make_box(b"trak", &[&make_box(b"tkhd", &[&tkhd]), &mdia]))
+    }
+}
+
+fn put(data: &mut [u8], at: usize, value: u64) -> Result<()> {
+    let value = u32::try_from(value).map_err(|_| Error::Mp4("the video is too long".into()))?;
+    data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    Ok(())
+}
+
+/// The matrix that leaves the picture as it is.
+fn identity(data: &mut [u8]) {
+    data[1] = 1;
+    data[17] = 1;
+    data[32] = 0x40;
 }

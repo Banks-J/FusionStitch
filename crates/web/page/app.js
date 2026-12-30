@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { Pair, View, fromView, multiply, transpose } from './view.js';
+import { GpuExport, canExport } from './export.js';
+import { Matcher, Pair, View, fromView, lensTurns, multiply } from './view.js';
 
 const $ = id => document.getElementById(id);
 const STYLES = { natural: [0.3, 50], steady: [1, 100], glide: [4, 100] };
@@ -15,6 +16,9 @@ let calibrationFile = null;    // number of the last file picked for its calibra
 let turn = 0, measured = null, seamTouched = false;
 let look = { yaw: 0, pitch: 0, fov: 90 };  // where the user looks in the 360 preview
 let dirty = false, exporting = false;
+let running = null;            // export on the graphics card
+const matcher = new Matcher();
+let matchedAt = null, light = null;
 
 function problem(text) {
   $('problem-text').textContent = text || '';
@@ -57,12 +61,19 @@ function handle(m) {
     return;
   }
   if (m.type === 'progress') return showProgress(m);
-  if (m.type === 'exported') {
+  if (m.type === 'assembling') return running?.begin();
+  if (m.type === 'assembled') {
+    m.seconds = (performance.now() - running.since) / 1000;
+    running = null;
+  }
+  if (m.type === 'exported' || m.type === 'assembled') {
     setExporting(false);
     $('export-result').textContent = `Finished in ${clock(m.seconds)}. Your browser saved the video with its downloads.`;
     return;
   }
   if (m.type === 'export_failed') {
+    running?.stop();
+    running = null;
     setExporting(false);
     $('export-result').textContent = m.text;
     return;
@@ -81,6 +92,12 @@ function handle(m) {
     if (!seamTouched) useMeasured();
     showSeam();
   }
+}
+
+async function getIndex(file, kind) {
+  const answer = await fetch(`/s/${token}/index/${file}/${kind}`);
+  if (!answer.ok) throw Error(await answer.text());
+  return answer.json();
 }
 
 async function ask(what, body) {
@@ -196,7 +213,7 @@ function requestOpen() {
 
 function closeClip() {
   pair?.close();
-  pair = info = poses = measured = null;
+  pair = info = poses = measured = light = matchedAt = null;
   seamTouched = false;
   look = { yaw: 0, pitch: 0, fov: 90 };
   hideStill();
@@ -239,6 +256,7 @@ function opened(m) {
   }
   if (!view) note('No preview in this browser. Full-quality frames and exports still work.');
   loadPoses();
+  showMethod();
 }
 
 // --- Settings ---------------------------------------------------------------------
@@ -299,8 +317,29 @@ function showSeam() {
 function showMode() {
   document.body.className = `mode-${mode()}`;
   $('size').replaceChildren(...SIZES[mode()].map(([value, text]) => new Option(text, value)));
+  showMethod();
   changed();
 }
+
+/** Export settings; the CPU export allows a few more. */
+const exportOptions = () => {
+  const width = Number($('size').value);
+  return {
+    width, height: Math.floor((mode() === 'flat' ? width * 9 / 16 : width / 2) / 2) * 2, h265: $('format').value === 'h265',
+    quality: Number($('quality').value), fps: info ? 1 / info.seconds_per_frame : 30,
+  };
+};
+
+let methodCount = 0;
+async function showMethod() {
+  const count = ++methodCount, able = await canExport(exportOptions());
+  if (count !== methodCount) return;
+  $('gpu').disabled = !able;
+  $('gpu').textContent = able ? 'Graphics card, fastest' : 'Graphics card: not available for this size and format';
+  if (!able && $('method').value === 'gpu') $('method').value = 'medium';
+  else if (able && !methodChosen) $('method').value = 'gpu';
+}
+let methodChosen = false;
 
 let poseTimer, poseCount = 0;
 function loadPoses() {
@@ -322,7 +361,6 @@ function changed() {
 
 // --- Picture ------------------------------------------------------------------------
 
-const rows = (list, at) => [0, 3, 6].map(i => [...list.subarray(at + i, at + i + 3)]);
 const frameAt = time => Math.max(0, Math.min(info.frames - 1, Math.round(time / info.seconds_per_frame)));
 const currentFrame = () => pair?.times[0] == null ? num('time') : frameAt(pair.times[0]);
 
@@ -336,15 +374,20 @@ function draw() {
   if (mode() === '360' && !map) wanted = multiply(wanted, fromView(look.yaw, look.pitch, 0));
   // Each lens uses the camera's orientation at the time of its own frame, so
   // small timing differences between the two videos don't show.
-  const steadied = poses && rows(poses, currentFrame() * 18 + 9);
-  const turns = info.lenses.map((lens, i) => {
-    let turn = wanted;
-    if (steadied) turn = multiply(transpose(rows(poses, frameAt(pair.times[i]) * 18)), multiply(steadied, wanted));
-    if (i === 1) turn = multiply(transpose(fromView(...s.back_adjust)), turn);
-    return multiply(lens.rotation, turn);
-  });
+  const frames = [currentFrame(), frameAt(pair.times[1])];
+  const turns = lensTurns(info.lenses, poses, frames, wanted, s.back_adjust);
+  if (!s.match_exposure) light = matchedAt = null;
+  else if (matchedAt !== frames[0]) {
+    // After a jump, start afresh instead of drifting to the new brightness.
+    if (matchedAt === null || Math.abs(frames[0] - matchedAt) > 8 || !pair.playing) matcher.reset();
+    light = matcher.update(view.measure(info.lenses, s.back_adjust));
+    matchedAt = frames[0];
+  }
   const flat = mode() === 'flat';
-  view.draw(info.lenses, turns, flat ? s.flat_fov : map ? 0 : look.fov, s.feather, flat ? 16 / 9 : map ? 2 : 0);
+  view.fit();
+  view.draw(info.lenses, turns, {
+    fov: flat ? s.flat_fov : map ? 0 : look.fov, feather: s.feather, aspect: flat ? 16 / 9 : map ? 2 : 0, light,
+  });
 }
 
 const note = text => { $('stage-note').textContent = text; };
@@ -414,27 +457,58 @@ function showProgress({ done, total, seconds }) {
   $('progress-text').textContent = `${total ? Math.floor(done / total * 100) : 0}% at ${speed.toFixed(1)} frames per second${left}`;
 }
 
+function exportName() {
+  const part = clip.part ? `_part${clip.part + 1}` : '';
+  return `fusion_${clip.number}${part}_${mode()}.mp4`;
+}
+
+function download(kind, name) {
+  const link = document.createElement('a');
+  link.download = name;
+  link.href = `/s/${token}/${kind}/${name}`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
 async function startExport() {
   problem('');
   $('export-result').textContent = '';
   if (pair?.playing) togglePlay();
   setExporting(true);
+  const options = exportOptions(), name = exportName();
   try {
+    if ($('method').value === 'gpu') return await exportOnGpu(options, name);
     await ask('export', {
-      look: settings(), width: Number($('size').value), h265: $('format').value === 'h265',
-      crf: Number($('quality').value), preset: $('preset').value,
+      look: settings(), width: options.width, h265: options.h265, crf: options.quality, preset: $('method').value,
     });
-    const link = document.createElement('a');
-    const part = clip.part ? `_part${clip.part + 1}` : '';
-    link.download = `fusion_${clip.number}${part}_${mode()}.mp4`;
-    link.href = `/s/${token}/export/${link.download}`;
-    document.body.append(link);
-    link.click();
-    link.remove();
+    download('export', name);
   } catch (e) {
+    running = null;
+    send({ type: 'cancel' });
     setExporting(false);
     $('export-result').textContent = e.message;
   }
+}
+
+async function exportOnGpu(options, name) {
+  const wanted = settings();
+  const [indexes, audio, orientation] = await Promise.all([
+    Promise.all(clip.video.map(id => getIndex(id, 'video'))),
+    getIndex(clip.video[0], 'audio'),
+    wanted.steady ? ask('track', wanted.steady).then(a => a.arrayBuffer()).then(d => new Float32Array(d)) : null,
+  ]);
+  const job = new GpuExport({
+    files: clip.video.map(id => files.get(id)), indexes, audio, info, poses: orientation,
+    settings: wanted, options, name,
+  }, { ask, send, socket, download: n => download('assemble', n) }, (done, total, seconds) => {
+    if (performance.now() - (job.shown || 0) < 300) return;
+    job.shown = performance.now();
+    showProgress({ done, total, seconds });
+  });
+  job.since = performance.now();
+  running = job;
+  if (!await job.run()) throw Error('Export stopped');
 }
 
 // --- Wiring --------------------------------------------------------------------------------
@@ -481,7 +555,9 @@ $('mute').onclick = () => {
 $('time').oninput = () => { hideStill(); pair?.seek(num('time') * info.seconds_per_frame); showClock(); };
 $('full').onclick = showStill;
 $('export').onclick = startExport;
-$('cancel').onclick = () => send({ type: 'cancel' });
+$('cancel').onclick = () => { running?.stop(); send({ type: 'cancel' }); };
+for (const id of ['size', 'quality', 'format']) $(id).onchange = showMethod;
+$('method').onchange = () => { methodChosen = true; };
 $('seam-auto').onclick = () => { useMeasured(); showSeam(); };
 
 document.querySelectorAll('[name=mode]').forEach(r => { r.onchange = showMode; });

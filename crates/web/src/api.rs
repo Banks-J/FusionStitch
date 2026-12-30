@@ -19,6 +19,7 @@ use fusionstitch_core::{
     lens::Lens,
     motion::{Heading, Motion, Stabilization, Track},
     mp4,
+    mux::{AudioSetup, PacketMuxer, VideoSetup},
     stitch::View,
     video::{self, Codec, Encoding, Input, Job, Output},
 };
@@ -338,10 +339,7 @@ pub async fn download(
     Path((token, name)): Path<(String, String)>,
 ) -> Result<Response, Failure> {
     let session = session(&app, &token)?;
-    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    if name.is_empty() || name.len() > 100 || !name.chars().all(safe) {
-        return Err(bad("unsuitable file name"));
-    }
+    check_name(&name)?;
     let busy = (StatusCode::CONFLICT, "another export is still running".to_string());
     let permit = app.exports.clone().try_acquire_owned().map_err(|_| busy)?;
     let export = session.export.lock().unwrap().take().ok_or_else(|| bad("nothing to export"))?;
@@ -381,13 +379,163 @@ pub async fn download(
             }
         }
     });
-    let body = Body::from_stream(stream::poll_fn(move |c| from.poll_recv(c)));
+    Ok(download_response(&name, Body::from_stream(stream::poll_fn(move |c| from.poll_recv(c)))))
+}
+
+/// The index of a recording's video or sound, so that the page can decode or copy
+/// it. Files are read by the page itself.
+pub async fn index(
+    State(app): State<Shared>,
+    Path((token, file, kind)): Path<(String, u32, String)>,
+) -> Result<Json<Value>, Failure> {
+    let session = session(&app, &token)?;
+    let handler = match kind.as_str() {
+        "video" => b"vide",
+        "audio" => b"soun",
+        _ => return Err(bad("unknown track")),
+    };
+    heavy(move || {
+        let (moov, _) = mp4::read_moov(&mut session.open(file).map_err(bad)?).map_err(bad)?;
+        let Some(media) = mp4::media(&moov, handler).map_err(bad)? else {
+            return Ok(Json(Value::Null));
+        };
+        let setup = match handler {
+            b"vide" => mp4::codec_setup(&media.entry, b"avcC")
+                .map_err(bad)?
+                .ok_or_else(|| bad("the recording is not H.264"))?
+                .to_vec(),
+            _ => media.entry,
+        };
+        let packets: Vec<_> = media
+            .packets
+            .iter()
+            .map(|p| {
+                json!([p.offset, p.size, p.ticks as i64 + p.shift as i64, p.duration, p.key as u8])
+            })
+            .collect();
+        Ok(Json(json!({"scale": media.scale, "setup": setup, "packets": packets})))
+    })
+    .await
+}
+
+/// A piece of video or sound from the page.
+pub struct Packet {
+    is_audio: bool,
+    key: bool,
+    duration: u32,
+    /// Empty at the end of the video.
+    data: Bytes,
+}
+
+impl Packet {
+    /// Layout: marker (4 bytes), sound?, key frame?, 2 unused, duration (4), data.
+    pub fn parse(message: &Bytes) -> Option<Self> {
+        let head = message.get(..12)?;
+        let data = message.slice(12..);
+        (!data.is_empty()).then(|| Self {
+            is_audio: head[4] != 0,
+            key: head[5] != 0,
+            duration: u32::from_le_bytes(head[8..12].try_into().unwrap()),
+            data,
+        })
+    }
+
+    pub fn end() -> Self {
+        Self { is_audio: false, key: false, duration: 0, data: Bytes::new() }
+    }
+}
+
+/// Describes a video that the page is about to send.
+#[derive(Deserialize)]
+pub struct Assembly {
+    width: u16,
+    height: u16,
+    h265: bool,
+    codec: Vec<u8>,
+    matrix: u16,
+    full_range: bool,
+    scale: u32,
+    is_360: bool,
+    audio: Option<(Vec<u8>, u32)>,
+}
+
+pub async fn prepare_assembly(
+    State(app): State<Shared>,
+    Path(token): Path<String>,
+    Json(assembly): Json<Assembly>,
+) -> Result<(), Failure> {
+    let session = session(&app, &token)?;
+    if app.exports.available_permits() == 0 {
+        return Err((StatusCode::CONFLICT, "another export is still running".into()));
+    }
+    *session.assembly.lock().unwrap() = Some(assembly);
+    Ok(())
+}
+
+/// Turns the page's packets into a download.
+pub async fn assemble(
+    State(app): State<Shared>,
+    Path((token, name)): Path<(String, String)>,
+) -> Result<Response, Failure> {
+    let session = session(&app, &token)?;
+    check_name(&name)?;
+    let busy = (StatusCode::CONFLICT, "another export is still running".to_string());
+    let permit = app.exports.clone().try_acquire_owned().map_err(|_| busy)?;
+    let a = session.assembly.lock().unwrap().take().ok_or_else(|| bad("nothing to export"))?;
+    let video = VideoSetup {
+        width: a.width,
+        height: a.height,
+        is_h265: a.h265,
+        codec: a.codec,
+        matrix: a.matrix,
+        full_range: a.full_range,
+        scale: a.scale,
+    };
+    let audio = a.audio.map(|(entry, scale)| AudioSetup { entry, scale });
+    let mut muxer = PacketMuxer::new(video, audio, a.is_360);
+    let (to_muxer, mut packets) = mpsc::channel::<Packet>(32);
+    *session.packets.lock().unwrap() = Some(to_muxer);
+    let (to, mut from) = mpsc::channel::<io::Result<Bytes>>(8);
+    session.tell(json!({"type": "assembling"}));
+    tokio::spawn(async move {
+        let _permit = permit;
+        while let Some(p) = packets.recv().await {
+            if p.data.is_empty() {
+                let end = muxer.finish().map(Bytes::from).map_err(io::Error::other);
+                let ok = end.is_ok();
+                if to.send(end).await.is_ok() && ok {
+                    session.tell(json!({"type": "assembled"}));
+                }
+                return;
+            }
+            let data = muxer.add(p.is_audio, p.key, p.duration, &p.data);
+            if !data.is_empty() && to.send(Ok(data.into())).await.is_err() {
+                // The download was cancelled in the browser.
+                session.tell(json!({"type": "export_failed", "text": "Export stopped"}));
+                return;
+            }
+        }
+        // Breaks off the download, so it can't pass for a complete file.
+        let _ = to.send(Err(io::Error::other("export stopped"))).await;
+    });
+    Ok(download_response(&name, Body::from_stream(stream::poll_fn(move |c| from.poll_recv(c)))))
+}
+
+fn check_name(name: &str) -> Result<(), Failure> {
+    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if name.is_empty() || name.len() > 100 || !name.chars().all(safe) {
+        return Err(bad("unsuitable file name"));
+    }
+    Ok(())
+}
+
+fn download_response(name: &str, body: Body) -> Response {
     let disposition = format!("attachment; filename=\"{name}\"");
     let headers = [
         (header::CONTENT_TYPE, "video/mp4".to_string()),
         (header::CONTENT_DISPOSITION, disposition),
     ];
-    Ok((headers, body).into_response())
+    (headers, body).into_response()
 }
 
 /// Start and end (exclusive) of a `bytes=a-b` range.

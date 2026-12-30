@@ -7,16 +7,30 @@ in vec2 corner;
 out vec2 at;
 void main() { at = corner * vec2(0.5, -0.5) + 0.5; gl_Position = vec4(corner, 0.0, 1.0); }`;
 
-const FRAGMENT = `#version 300 es
+const COMMON = `#version 300 es
 precision highp float;
+precision highp int;
 in vec2 at;
-out vec4 color;
 uniform sampler2D images[2];
 uniform mat3 turn[2];
 uniform vec4 poly[2];
 uniform vec2 center[2], size[2];
-uniform float aspect, spread, feather;  // spread 0 shows the whole sphere
 const float PI = 3.14159265358979;
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+// Position in the lens image, and the angle from the lens axis.
+vec3 project(int i, vec3 d) {
+  float side = length(d.xy), a = atan(side, d.z);
+  float r = a * (poly[i].x + a * (poly[i].y + a * (poly[i].z + a * poly[i].w)));
+  vec2 p = side > 1e-6 ? d.xy / side * r : vec2(0.0);
+  return vec3(center[i] + vec2(p.x, -p.y) * size[i], a);
+}`;
+
+const FRAGMENT = `${COMMON}
+out vec4 color;
+uniform float aspect, spread, feather;  // spread 0 shows the whole sphere
+uniform float overall, local[32];       // brightness difference, see exposure.rs
+uniform bool fine;                      // bicubic sampling, for exports
 
 vec3 direction() {
   if (spread == 0.0) {
@@ -26,20 +40,91 @@ vec3 direction() {
   return normalize(vec3((2.0 * at.x - 1.0) * spread, (1.0 - 2.0 * at.y) * spread / aspect, 1.0));
 }
 
-// Position in the lens image, and the angle from the lens axis.
-vec3 project(int i, vec3 dir) {
-  vec3 d = turn[i] * dir;
-  float side = length(d.xy), a = atan(side, d.z);
-  float r = a * (poly[i].x + a * (poly[i].y + a * (poly[i].z + a * poly[i].w)));
-  vec2 p = side > 1e-6 ? d.xy / side * r : vec2(0.0);
-  return vec3(center[i] + vec2(p.x, -p.y) * size[i], a);
+vec4 weights(float t) {
+  float t2 = t * t, t3 = t2 * t;
+  return vec4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
+}
+
+vec3 look(int n, vec2 p) {
+  if (!fine) return n == 0 ? textureLod(images[0], p, 0.0).rgb : textureLod(images[1], p, 0.0).rgb;
+  ivec2 whole = n == 0 ? textureSize(images[0], 0) : textureSize(images[1], 0);
+  vec2 q = p * vec2(whole) - 0.5, f = fract(q);
+  ivec2 first = ivec2(floor(q)) - 1;
+  vec4 wx = weights(f.x), wy = weights(f.y);
+  vec3 sum = vec3(0.0);
+  for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+    ivec2 c = clamp(first + ivec2(i, j), ivec2(0), whole - 1);
+    sum += (n == 0 ? texelFetch(images[0], c, 0).rgb : texelFetch(images[1], c, 0).rgb) * wx[i] * wy[j];
+  }
+  return clamp(sum, 0.0, 1.0);
+}
+
+vec3 adjust(vec3 c, float gain) {
+  float y = dot(c, LUMA);
+  return y * gain / (1.0 + (gain - 1.0) * y) + (c - y) * gain / (1.0 + (gain - 1.0) * 0.4);
 }
 
 void main() {
-  vec3 dir = direction(), f = project(0, dir), b = project(1, dir);
-  float share = smoothstep(0.0, 1.0, (b.z - f.z) / (2.0 * feather) + 0.5);
-  color = vec4(mix(textureLod(images[1], b.xy, 0.0).rgb, textureLod(images[0], f.xy, 0.0).rgb, share), 1.0);
+  vec3 dir = direction(), body = turn[0] * dir;
+  vec3 f = project(0, body), b = project(1, turn[1] * dir);
+  float apart = b.z - f.z, share = smoothstep(0.0, 1.0, apart / (2.0 * feather) + 0.5);
+  float reach = 1.0 - smoothstep(0.0, 1.0, abs(apart) / 2.0 / radians(40.0));
+  float place = fract(atan(body.y, body.x) / (2.0 * PI)) * 32.0;
+  int k = int(place) % 32;
+  float gain = exp((overall + reach * mix(local[k], local[(k + 1) % 32], fract(place))) / 2.0);
+  vec3 sum = vec3(0.0);
+  if (share > 0.0) sum += share * adjust(look(0, f.xy), 1.0 / gain);
+  if (share < 1.0) sum += (1.0 - share) * adjust(look(1, b.xy), gain);
+  color = vec4(clamp(sum, 0.0, 1.0), 1.0);
 }`;
+
+// Both lenses' brightness for the same directions around the seam.
+const RING = [720, 9];
+const RING_FRAGMENT = `${COMMON}
+out vec4 color;
+float bright(int n, vec2 p) {
+  float sum = 0.0;
+  vec2 unit = 1.0 / vec2(n == 0 ? textureSize(images[0], 0) : textureSize(images[1], 0));
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    vec2 q = p + vec2(i, j) * unit;
+    sum += dot(n == 0 ? textureLod(images[0], q, 0.0).rgb : textureLod(images[1], q, 0.0).rgb, LUMA);
+  }
+  return sum / 9.0;
+}
+void main() {
+  float a = floor(gl_FragCoord.x) / ${RING[0]}.0 * 2.0 * PI;
+  float off = radians((floor(gl_FragCoord.y) / ${RING[1] - 1}.0 * 2.0 - 1.0) * 4.0);
+  vec3 dir = vec3(cos(off) * cos(a), cos(off) * sin(a), sin(off));
+  color = vec4(bright(0, project(0, turn[0] * dir).xy), bright(1, project(1, turn[1] * dir).xy), 0.0, 1.0);
+}`;
+
+/** Follows the brightness difference between the lenses. Mirrors exposure.rs. */
+export class Matcher {
+  constructor() { this.reset(); }
+
+  reset() { this.state = null; }
+
+  update(pixels) {
+    const odds = v => { const c = Math.min(247, Math.max(8, v)); return Math.log(c / (255 - c)); };
+    const middle = list => list.sort((a, b) => a - b)[list.length >> 1];
+    const clamp = (v, m) => Math.min(m, Math.max(-m, v));
+    const usual = v => v >= 45 && v <= 225;
+    const sectors = Array.from({ length: 32 }, () => []), mid = [];
+    for (let i = 0; i < RING[0] * RING[1]; i++) {
+      const [f, b] = [pixels[4 * i], pixels[4 * i + 1]], diff = odds(f) - odds(b);
+      sectors[Math.round((i % RING[0]) / RING[0] * 32) % 32].push(diff);
+      if (usual(f) && usual(b)) mid.push(diff);
+    }
+    const old = this.state;
+    const overall = mid.length > RING[0] * RING[1] / 20 ? clamp(middle(mid), 1.4) : old ? old.overall : 0;
+    const raw = sectors.map(s => clamp(middle(s) - overall, 1.2));
+    const local = raw.map((v, i) => (raw[(i + 31) % 32] + 2 * v + raw[(i + 1) % 32]) / 4);
+    const follow = (a, b) => a + 0.25 * (b - a);
+    this.state = old ? { overall: follow(old.overall, overall), local: local.map((v, i) => follow(old.local[i], v)) }
+      : { overall, local };
+    return this.state;
+  }
+}
 
 const radians = d => d * Math.PI / 180;
 export const multiply = (a, b) =>
@@ -58,24 +143,16 @@ export function fromView(yaw, pitch, roll) {
 export class View {
   constructor(canvas) {
     this.canvas = canvas;
-    const gl = this.gl = canvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true });
+    const gl = this.gl = canvas.getContext('webgl2', {
+      alpha: false, antialias: false, preserveDrawingBuffer: true, powerPreference: 'high-performance',
+    });
     if (!gl) throw Error('This browser has WebGL turned off, which the preview needs.');
-    const program = gl.createProgram();
-    for (const [type, text] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
-      const shader = gl.createShader(type);
-      gl.shaderSource(shader, text);
-      gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
-      gl.attachShader(program, shader);
-    }
-    gl.linkProgram(program);
-    gl.useProgram(program);
-    this.at = name => gl.getUniformLocation(program, name);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-    const corner = gl.getAttribLocation(program, 'corner');
-    gl.enableVertexAttribArray(corner);
-    gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    this.main = this.program(FRAGMENT);
+    this.ring = this.program(RING_FRAGMENT);
     this.textures = [0, 1].map(i => {
       const texture = gl.createTexture();
       gl.activeTexture(gl.TEXTURE0 + i);
@@ -84,40 +161,108 @@ export class View {
         [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR]]) {
         gl.texParameteri(gl.TEXTURE_2D, key, value);
       }
-      gl.uniform1i(this.at(`images[${i}]`), i);
       return texture;
+    });
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, ...RING);
+    this.target = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.target);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.pixels = new Uint8Array(4 * RING[0] * RING[1]);
+  }
+
+  program(fragment) {
+    const gl = this.gl, program = gl.createProgram();
+    for (const [type, text] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, fragment]]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, text);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+      gl.attachShader(program, shader);
+    }
+    gl.bindAttribLocation(program, 0, 'corner');
+    gl.linkProgram(program);
+    const places = new Map();
+    const at = name => {
+      if (!places.has(name)) places.set(name, gl.getUniformLocation(program, name));
+      return places.get(name);
+    };
+    return { program, at };
+  }
+
+  upload(i, picture) {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0 + i);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, picture);
+  }
+
+  use({ program, at }, lenses, turns) {
+    const gl = this.gl;
+    gl.useProgram(program);
+    lenses.forEach((lens, i) => {
+      gl.uniform1i(at(`images[${i}]`), i);
+      gl.uniformMatrix3fv(at(`turn[${i}]`), true, turns[i].flat());
+      gl.uniform4fv(at(`poly[${i}]`), lens.poly);
+      gl.uniform2fv(at(`center[${i}]`), lens.center);
+      gl.uniform2fv(at(`size[${i}]`), lens.scale);
     });
   }
 
-  upload(i, video) {
+  /** Compares both lenses around the seam. `backAdjust` is the seam correction. */
+  measure(lenses, backAdjust) {
     const gl = this.gl;
-    gl.activeTexture(gl.TEXTURE0 + i);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
+    const turns = [lenses[0].rotation, multiply(lenses[1].rotation, transpose(fromView(...backAdjust)))];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.target);
+    gl.viewport(0, 0, ...RING);
+    this.use(this.ring, lenses, turns);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.readPixels(0, 0, ...RING, gl.RGBA, gl.UNSIGNED_BYTE, this.pixels);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return this.pixels;
+  }
+
+  /** Fits the drawing area to the space the page gives the canvas. */
+  fit() {
+    const ratio = Math.min(devicePixelRatio || 1, 2), canvas = this.canvas;
+    const [w, h] = [Math.round(canvas.clientWidth * ratio), Math.round(canvas.clientHeight * ratio)];
+    if (canvas.width !== w || canvas.height !== h) [canvas.width, canvas.height] = [w, h];
   }
 
   /** `turns`: rotation from the picture to each lens. `fov` 0 shows the whole sphere. */
-  draw(lenses, turns, fov, feather, aspect) {
-    const { gl, canvas } = this;
-    const ratio = Math.min(devicePixelRatio || 1, 2);
-    const [w, h] = [Math.round(canvas.clientWidth * ratio), Math.round(canvas.clientHeight * ratio)];
-    if (canvas.width !== w || canvas.height !== h) [canvas.width, canvas.height] = [w, h];
+  draw(lenses, turns, { fov, feather, aspect, light, fine }) {
+    const { gl, canvas: { width: w, height: h } } = this;
     const shape = aspect || w / h;
     const [pw, ph] = w / h > shape ? [Math.round(h * shape), h] : [w, Math.round(w / shape)];
     gl.viewport(0, 0, w, h);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.viewport((w - pw) >> 1, (h - ph) >> 1, pw, ph);
-    lenses.forEach((lens, i) => {
-      gl.uniformMatrix3fv(this.at(`turn[${i}]`), true, turns[i].flat());
-      gl.uniform4fv(this.at(`poly[${i}]`), lens.poly);
-      gl.uniform2fv(this.at(`center[${i}]`), lens.center);
-      gl.uniform2fv(this.at(`size[${i}]`), lens.scale);
-    });
-    gl.uniform1f(this.at('aspect'), shape);
-    gl.uniform1f(this.at('spread'), fov ? Math.tan(radians(fov) / 2) : 0);
-    gl.uniform1f(this.at('feather'), radians(feather));
+    this.use(this.main, lenses, turns);
+    const at = this.main.at;
+    gl.uniform1f(at('aspect'), shape);
+    gl.uniform1f(at('spread'), fov ? Math.tan(radians(fov) / 2) : 0);
+    gl.uniform1f(at('feather'), radians(feather));
+    gl.uniform1f(at('overall'), light ? light.overall : 0);
+    gl.uniform1fv(at('local[0]'), light ? light.local : new Float32Array(32));
+    gl.uniform1i(at('fine'), fine ? 1 : 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
+}
+
+const rows = (list, at) => [0, 3, 6].map(i => [...list.subarray(at + i, at + i + 3)]);
+
+/** Rotation from the picture to each lens. `frames`: frame number shown by each
+ * lens; `poses`: camera and steadied orientations, or null. */
+export function lensTurns(lenses, poses, frames, wanted, backAdjust) {
+  const steadied = poses && rows(poses, frames[0] * 18 + 9);
+  return lenses.map((lens, i) => {
+    let turn = wanted;
+    if (steadied) turn = multiply(transpose(rows(poses, frames[i] * 18)), multiply(steadied, wanted));
+    if (i === 1) turn = multiply(transpose(fromView(...backAdjust)), turn);
+    return multiply(lens.rotation, turn);
+  });
 }
 
 /** Plays the front and back videos in step. Times are on the front recording's clock. */

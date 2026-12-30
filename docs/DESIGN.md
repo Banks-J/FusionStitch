@@ -7,11 +7,10 @@ One Rust program does the work and serves the web interface.
 - **Backend:** finds clips, reads metadata, stitches, runs the export queue.
   FFmpeg decodes and encodes.
 - **Web interface:** previews and settings. The browser plays the camera's small
-  `.LRV` files itself and stitches them with WebGL, using the same maths. The
-  brightness matching is only in exports and full-quality frames.
-- **Export is CPU only.** It needs no drivers or GPU access, gives the same
-  result everywhere, and x264/x265 compress slightly better than hardware
-  encoders. The cost is speed.
+  `.LRV` files itself and stitches them with WebGL, using the same maths.
+- **Export on the processor** works everywhere and compresses best, but is slow.
+- **Export on the graphics card** runs in the browser, so the container needs no
+  GPU access. It is many times faster, but needs a browser with hardware encoding.
 
 ## Stitching
 
@@ -71,8 +70,8 @@ these restrictions.
 ## Browser support
 
 Firefox and Chromium-based browsers, including over plain HTTP on a home
-network. That rules out APIs limited to HTTPS or to Chromium, such as WebCodecs,
-WebGPU and the file system picker.
+network. The basics therefore avoid APIs limited to HTTPS or to Chromium. Export on
+the graphics card needs WebCodecs, so it is offered only where that works.
 
 ## Reading recordings from the browser
 
@@ -80,6 +79,22 @@ The page gives each file a number and announces its size over a WebSocket. When
 the backend needs part of a file, it asks for that 1 MB piece. FFmpeg reads
 recordings through a local address that is backed by these requests, so nothing
 is uploaded in advance. About 48 MB of recent pieces are kept in memory.
+
+## Export on the graphics card
+
+`export.js` does the heavy work in the page:
+
+1. The server sends the index of both recordings. The page reads and decodes them
+   itself with WebCodecs.
+2. WebGL stitches each frame with the preview's shader, using bicubic sampling.
+3. The brightness difference is measured on the graphics card, and followed with the
+   same rules as `exposure.rs`.
+4. The browser's hardware encoder compresses the frames.
+5. Finished packets go to the server, which writes them into the download together
+   with the copied sound (`PacketMuxer` in `mux.rs`).
+
+On a test clip the result matched the processor export at 44 dB PSNR. Browsers offer
+few encoder settings, so quality is raised with the bitrate.
 
 ## Streaming exports
 

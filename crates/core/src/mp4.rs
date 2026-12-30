@@ -152,6 +152,129 @@ pub fn samples(moov: &[u8], format: &[u8; 4]) -> Result<Option<Vec<Sample>>> {
     Ok(None)
 }
 
+/// One frame or audio packet, in file order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Packet {
+    pub offset: u64,
+    pub size: u32,
+    /// Decode time, duration and shift to the presentation time, in track units.
+    pub ticks: u64,
+    pub duration: u32,
+    pub shift: i32,
+    /// Can be decoded without earlier packets.
+    pub key: bool,
+}
+
+/// A track with everything needed to decode or copy it.
+#[derive(Debug, Clone)]
+pub struct Media {
+    /// The sample entry box, which describes the codec.
+    pub entry: Vec<u8>,
+    pub scale: u32,
+    pub packets: Vec<Packet>,
+}
+
+/// Reads the index of the first track of a kind: `vide` or `soun`.
+pub fn media(moov: &[u8], handler: &[u8; 4]) -> Result<Option<Media>> {
+    const LIMIT: usize = 5_000_000;
+    let root = find(moov, &[b"moov"])?.ok_or_else(|| Error::Mp4("no moov box".into()))?;
+    for trak in boxes(moov, root.body, root.end)?.into_iter().filter(|b| &b.kind == b"trak") {
+        let t = &moov[trak.start..trak.end];
+        let hdlr = find(t, &[b"trak", b"mdia", b"hdlr"])?;
+        if hdlr.and_then(|h| t[h.body..h.end].get(8..12)) != Some(handler) {
+            continue;
+        }
+        let mdhd = find(t, &[b"trak", b"mdia", b"mdhd"])?
+            .ok_or_else(|| Error::Mp4("no mdhd box".into()))?;
+        let table = |kind: &[u8; 4]| -> Result<Option<Fields>> {
+            let b = find(t, &[b"trak", b"mdia", b"minf", b"stbl", kind])?;
+            Ok(b.map(|b| Fields(&t[b.body..b.end])))
+        };
+        let get = |kind: &[u8; 4]| {
+            let name = String::from_utf8_lossy(kind).into_owned();
+            table(kind)?.ok_or_else(|| Error::Mp4(format!("no {name} table")))
+        };
+        let stsd = get(b"stsd")?.0;
+        let entry = *boxes(stsd, 8, stsd.len())?
+            .first()
+            .ok_or_else(|| Error::Mp4("no sample entry".into()))?;
+        let (sizes, runs) = (get(b"stsz")?, get(b"stsc")?);
+        let wide = table(b"co64")?;
+        let is_wide = wide.is_some();
+        let chunks = wide.map_or_else(|| get(b"stco"), Ok)?;
+        let (fixed, count) = (sizes.u32(4)?, sizes.u32(8)? as usize);
+        if count > LIMIT {
+            return Err(Error::Mp4("implausibly many frames".into()));
+        }
+        // Tables of (count, value) pairs, spread out to one value per packet.
+        let spread = |table: Fields| -> Result<Vec<u32>> {
+            let mut out = Vec::new();
+            for i in 0..table.u32(4)? as usize {
+                let n = table.u32(8 + 8 * i)? as usize;
+                out.resize((out.len() + n).min(count), table.u32(12 + 8 * i)?);
+            }
+            out.resize(count, out.last().copied().unwrap_or(0));
+            Ok(out)
+        };
+        let durations = spread(get(b"stts")?)?;
+        let shifts = table(b"ctts")?.map(spread).transpose()?;
+        let keys = table(b"stss")?;
+        let mut is_key = vec![keys.is_none(); count];
+        if let Some(keys) = keys {
+            for i in 0..keys.u32(4)? as usize {
+                let n = keys.u32(8 + 4 * i)? as usize;
+                if let Some(k) = n.checked_sub(1).and_then(|n| is_key.get_mut(n)) {
+                    *k = true;
+                }
+            }
+        }
+        let (mut packets, mut run, mut ticks) = (Vec::with_capacity(count), 0, 0);
+        let run_count = runs.u32(4)? as usize;
+        for chunk in 0..chunks.u32(4)? as usize {
+            while run + 1 < run_count && runs.u32(8 + 12 * (run + 1))? as usize <= chunk + 1 {
+                run += 1;
+            }
+            let mut offset = if is_wide {
+                chunks.u64(8 + 8 * chunk)?
+            } else {
+                chunks.u32(8 + 4 * chunk)? as u64
+            };
+            for _ in 0..runs.u32(12 + 12 * run)? {
+                let i = packets.len();
+                if i == count {
+                    break;
+                }
+                let size = if fixed != 0 { fixed } else { sizes.u32(12 + 4 * i)? };
+                if size > MAX_SAMPLE {
+                    return Err(Error::Mp4("a frame is implausibly large".into()));
+                }
+                packets.push(Packet {
+                    offset,
+                    size,
+                    ticks,
+                    duration: durations[i],
+                    shift: shifts.as_ref().map_or(0, |s| s[i] as i32),
+                    key: is_key[i],
+                });
+                offset += size as u64;
+                ticks += durations[i] as u64;
+            }
+        }
+        return Ok(Some(Media {
+            entry: stsd[entry.start..entry.end].to_vec(),
+            scale: timescale(&t[mdhd.body..mdhd.end])? as u32,
+            packets,
+        }));
+    }
+    Ok(None)
+}
+
+/// The codec setup inside a video sample entry, such as `avcC`.
+pub fn codec_setup<'a>(entry: &'a [u8], kind: &[u8; 4]) -> Result<Option<&'a [u8]>> {
+    let kids = boxes(entry, 8 + 78, entry.len())?;
+    Ok(kids.iter().find(|b| &b.kind == kind).map(|b| &entry[b.body..b.end]))
+}
+
 /// Start and length in seconds of the first video track. The start is on the
 /// same clock as [`Sample::time`].
 pub fn video_timing(moov: &[u8]) -> Result<(f64, f64)> {

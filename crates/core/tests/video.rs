@@ -8,6 +8,8 @@ use common::{calibration, photograph, scene};
 use fusionstitch_core::{
     geom::Projection,
     lens::Lens,
+    mp4,
+    mux::{PacketMuxer, VideoSetup},
     stitch::{Plane, View},
     video::{self, Codec, Encoding, Input, Job, Output},
 };
@@ -97,6 +99,36 @@ fn stitches_and_matches_exposure() {
     let apart = out.iter().zip(&again).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>();
     assert!(apart / (again.len() as f64) < 0.5);
     assert!(video::still(&late, &cal).unwrap().starts_with(&[0xff, 0xd8]));
+
+    // The same packets once more, as when the browser encodes the video.
+    let (moov, _) = mp4::read_moov(&mut std::fs::File::open(&streamed).unwrap()).unwrap();
+    let media = mp4::media(&moov, b"vide").unwrap().unwrap();
+    assert!(media.packets[0].key && media.packets.len() == 8);
+    let setup = VideoSetup {
+        width: size.0 as u16,
+        height: size.1 as u16,
+        is_h265: false,
+        codec: mp4::codec_setup(&media.entry, b"avcC").unwrap().unwrap().to_vec(),
+        matrix: 1,
+        full_range: false,
+        scale: media.scale,
+    };
+    let source = std::fs::read(&streamed).unwrap();
+    let mut muxer = PacketMuxer::new(setup, None, true);
+    let mut file = Vec::new();
+    for p in &media.packets {
+        let data = &source[p.offset as usize..][..p.size as usize];
+        file.extend(muxer.add(false, p.key, p.duration, data));
+    }
+    file.extend(muxer.finish().unwrap());
+    let packed = dir.join("packed.mp4");
+    std::fs::write(&packed, file).unwrap();
+    let info = video::probe(&Input::file(&packed)).unwrap();
+    assert_eq!((info.width, info.height, info.frames), (size.0, size.1, Some(8)));
+    assert_eq!(decoded(&packed), again);
+    let (moov, _) = mp4::read_moov(&mut std::fs::File::open(&packed).unwrap()).unwrap();
+    let entry = mp4::media(&moov, b"vide").unwrap().unwrap().entry;
+    assert!(mp4::codec_setup(&entry, b"sv3d").unwrap().is_some());
 
     std::fs::remove_dir_all(&dir).unwrap();
     let mut total = 0.;

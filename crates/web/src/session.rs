@@ -57,6 +57,9 @@ pub struct Session {
     pub clip: Mutex<Option<Arc<Clip>>>,
     pub export: Mutex<Option<api::Export>>,
     pub cancel: AtomicBool,
+    /// Takes the packets of a video that the page encodes itself.
+    pub packets: Mutex<Option<mpsc::Sender<api::Packet>>>,
+    pub assembly: Mutex<Option<api::Assembly>>,
 }
 
 #[derive(Deserialize)]
@@ -72,7 +75,12 @@ enum Incoming {
         request: u32,
     },
     Cancel,
+    /// All packets of a video have been sent.
+    PacketsDone,
 }
+
+/// Marks a binary message as a video packet instead of an answer.
+const PACKET: u32 = u32::MAX;
 
 fn new_token() -> String {
     let mut bytes = [0u8; 16];
@@ -93,6 +101,8 @@ pub async fn run(app: Shared, socket: WebSocket) {
         clip: Mutex::default(),
         export: Mutex::default(),
         cancel: AtomicBool::new(false),
+        packets: Mutex::default(),
+        assembly: Mutex::default(),
     });
     app.sessions.lock().unwrap().insert(session.token.clone(), session.clone());
     session.tell(json!({
@@ -109,6 +119,16 @@ pub async fn run(app: Shared, socket: WebSocket) {
         match message {
             Message::Binary(data) if data.len() >= 4 => {
                 let request = u32::from_le_bytes(data[..4].try_into().unwrap());
+                if request == PACKET {
+                    let to = session.packets.lock().unwrap().clone();
+                    if let (Some(to), Some(packet)) = (to, api::Packet::parse(&data)) {
+                        // Waits while the download is slower than the encoder.
+                        if to.send(packet).await.is_err() {
+                            session.packets.lock().unwrap().take();
+                        }
+                    }
+                    continue;
+                }
                 let waiting = session.requests.lock().unwrap().waiting.remove(&request);
                 if let Some(answer) = waiting {
                     let _ = answer.send(data.slice(4..));
@@ -123,7 +143,16 @@ pub async fn run(app: Shared, socket: WebSocket) {
                 Ok(Incoming::Unreadable { request }) => {
                     session.requests.lock().unwrap().waiting.remove(&request);
                 }
-                Ok(Incoming::Cancel) => session.cancel.store(true, Ordering::Relaxed),
+                Ok(Incoming::Cancel) => {
+                    session.cancel.store(true, Ordering::Relaxed);
+                    session.packets.lock().unwrap().take();
+                }
+                Ok(Incoming::PacketsDone) => {
+                    let to = session.packets.lock().unwrap().take();
+                    if let Some(to) = to {
+                        let _ = to.send(api::Packet::end()).await;
+                    }
+                }
                 Err(_) => {}
             },
             Message::Close(_) => break,
@@ -133,6 +162,7 @@ pub async fn run(app: Shared, socket: WebSocket) {
     // Anything still waiting for the page fails now instead of hanging.
     app.sessions.lock().unwrap().remove(&session.token);
     session.cancel.store(true, Ordering::Relaxed);
+    session.packets.lock().unwrap().take();
     let mut requests = session.requests.lock().unwrap();
     requests.closed = true;
     requests.waiting.clear();
