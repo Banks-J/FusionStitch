@@ -150,9 +150,16 @@ export class Pair {
     let first = onFirst;
     const take = time => {
       if (this.closed) return;
+      // The picture can be newer than the announced one. Stabilisation needs the
+      // exact time, which a captured frame carries. Firefox always says 0 here.
+      let frame = null;
+      try { frame = new VideoFrame(video); } catch { /* not supported here */ }
+      const exact = frame && frame.timestamp / 1e6;
+      if (exact > 0 && Math.abs(exact - time) < 0.2) time = exact;
       if (first) { first(time); first = null; }
       this.times[i] = time + this.shift[i];
-      this.onFrame(i, video);
+      this.onFrame(i, frame || video);
+      frame?.close();
       if (i === 0) this.align();
     };
     if (video.requestVideoFrameCallback) {

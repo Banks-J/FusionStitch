@@ -95,7 +95,9 @@ pub async fn run(app: Shared, socket: WebSocket) {
         cancel: AtomicBool::new(false),
     });
     app.sessions.lock().unwrap().insert(session.token.clone(), session.clone());
-    session.tell(json!({"type": "session", "token": session.token}));
+    session.tell(json!({
+        "type": "session", "token": session.token, "version": env!("CARGO_PKG_VERSION"),
+    }));
     let writer = tokio::spawn(async move {
         while let Some(message) = queue.recv().await {
             if send.send(message).await.is_err() {

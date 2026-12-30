@@ -293,7 +293,13 @@ fn encoder(job: &Job, how: &Encoding, info: &VideoInfo) -> Result<Command> {
     match how.codec {
         Codec::H264 => c.args(["-c:v", "libx264"]),
         Codec::H265 => {
-            c.args(["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", "log-level=error"])
+            // By default x265 leaves most of a large processor idle.
+            let cores = thread::available_parallelism().map_or(4, |n| n.get());
+            let threads = (cores / 3).clamp(1, 8);
+            let options = format!(
+                "log-level=error:ctu=32:frame-threads={threads}:lookahead-slices={threads}"
+            );
+            c.args(["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", &options])
         }
     };
     c.args(["-crf", &how.crf.to_string(), "-preset", &how.preset]);

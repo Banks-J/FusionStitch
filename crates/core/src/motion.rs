@@ -52,18 +52,16 @@ impl Motion {
     /// Takes (time in the video, GPMF data) pairs.
     pub fn from_payloads(payloads: &[(f64, Vec<u8>)]) -> Result<Self> {
         let (mut gyro, mut accel) = (Vec::new(), Vec::new());
-        // Difference between the camera's clock and the video.
-        let mut clock = None;
+        // Difference between the camera's clock and the video, once per block.
+        let mut clocks = Vec::new();
         for (time, data) in payloads {
             let devices = gpmf::parse(data)?;
             let streams: Vec<&Item> =
                 devices.iter().flat_map(|d| &d.children).filter(|s| &s.key == b"STRM").collect();
             let stamp = |s: &Item| Some(s.child(b"STMP")?.numbers().first()? * 1e-6);
             // Exposure times are stamped per frame, so they tie the clocks together.
-            if clock.is_none() {
-                let shutter = streams.iter().find(|s| s.child(b"SHUT").is_some());
-                clock = shutter.and_then(|s| stamp(s)).map(|t| t - time);
-            }
+            let shutter = streams.iter().find(|s| s.child(b"SHUT").is_some());
+            clocks.extend(shutter.and_then(|s| stamp(s)).map(|t| t - time));
             for s in streams {
                 for (key, out) in [(b"GYRO", &mut gyro), (b"ACCL", &mut accel)] {
                     if let (Some(item), Some(at)) = (s.child(key), stamp(s)) {
@@ -74,7 +72,12 @@ impl Motion {
                 }
             }
         }
-        let clock = clock.ok_or_else(|| Error::Gpmf("the motion data has no timestamps".into()))?;
+        // The first block of a recording can include a frame from before the video
+        // starts, so its stamp is a frame too early. The middle value is safe.
+        clocks.sort_by(f64::total_cmp);
+        let clock = *clocks
+            .get(clocks.len() / 2)
+            .ok_or_else(|| Error::Gpmf("the motion data has no timestamps".into()))?;
         // The sensors sit differently in the camera than the lenses.
         let motion = Self {
             gyro: spread(&gyro, clock, |[a, b, c]| [b, -c, -a]),
@@ -304,6 +307,45 @@ mod tests {
             gyro: readings(|t| tilt.apply([0., 0.5 * (t * 9.).cos(), 0.])),
             accel: readings(|_| up),
         }
+    }
+
+    /// Builds one second of motion data the way the camera stores it.
+    fn block(shutter_stamp: u64, stamp: u64) -> Vec<u8> {
+        let klv = |key: &[u8; 4], kind: u8, size: u8, count: u16, body: &[u8]| {
+            let mut out = [&key[..], &[kind, size], &count.to_be_bytes(), body].concat();
+            out.resize(out.len().next_multiple_of(4), 0);
+            out
+        };
+        let stream = |key: &[u8; 4], stamp: u64, width: usize, rows: usize| {
+            let body: Vec<u8> = (0..width * rows).flat_map(|_| 1f32.to_be_bytes()).collect();
+            let inner = [
+                klv(b"STMP", b'J', 8, 1, &stamp.to_be_bytes()),
+                klv(key, b'f', 4 * width as u8, rows as u16, &body),
+            ]
+            .concat();
+            klv(b"STRM", 0, 1, inner.len() as u16, &inner)
+        };
+        let all = [
+            stream(b"SHUT", shutter_stamp, 1, 30),
+            stream(b"GYRO", stamp, 3, 100),
+            stream(b"ACCL", stamp, 3, 100),
+        ]
+        .concat();
+        klv(b"DEVC", 0, 1, all.len() as u16, &all)
+    }
+
+    #[test]
+    fn early_first_stamp_does_not_shift_the_clock() {
+        let start = 7_000_000;
+        let blocks: Vec<_> = (0..5u64)
+            .map(|i| {
+                let stamp = start + i * 1_000_000;
+                // The first block begins one frame before the video.
+                (i as f64, block(if i == 0 { stamp - 33_333 } else { stamp }, stamp))
+            })
+            .collect();
+        let motion = Motion::from_payloads(&blocks).unwrap();
+        assert!(motion.gyro[0].time.abs() < 1e-6, "{}", motion.gyro[0].time);
     }
 
     #[test]

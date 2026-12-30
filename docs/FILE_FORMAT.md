@@ -47,7 +47,9 @@ readings a, b, c in stored order:
 | `ACCL` | −b | c | a |
 
 `STMP` gives microseconds on the camera's clock. The first `SHUT` stamp belongs
-to the first frame of the block, and the picture matches the gyroscope about
+to the first frame of the block. An uncut recording's first block has one extra
+entry from before the video starts, so its stamp must not be used for alignment.
+The stamp marks a frame's time, and the picture matches the gyroscope about
 27 ms before that stamp. These values were measured by comparing image motion
 with the gyroscope on one camera at 5.2K, 30 frames per second.
 

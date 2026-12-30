@@ -51,7 +51,11 @@ async function sendPiece({ request, file, offset, length }) {
 
 function handle(m) {
   if (m.type === 'read') return sendPiece(m);
-  if (m.type === 'session') { token = m.token; return; }
+  if (m.type === 'session') {
+    token = m.token;
+    $('version').textContent = m.version;
+    return;
+  }
   if (m.type === 'progress') return showProgress(m);
   if (m.type === 'exported') {
     setExporting(false);
