@@ -58,8 +58,9 @@ pub enum Codec {
 /// Everything that decides how a picture looks.
 #[derive(Debug, Clone)]
 pub struct Job {
-    pub front: Input,
-    pub back: Input,
+    /// Chapters of each lens, in order.
+    pub front: Vec<Input>,
+    pub back: Vec<Input>,
     pub view: View,
     /// Output size; both sides must be even.
     pub size: (usize, usize),
@@ -119,14 +120,53 @@ pub fn probe(input: &Input) -> Result<VideoInfo> {
     }
 }
 
+/// The chapters of one lens, with the number of frames in each.
+type Parts = Vec<(Input, u64)>;
+
+/// Checks that the chapters of a recording fit together.
+fn probe_parts(inputs: &[Input]) -> Result<(VideoInfo, Parts)> {
+    let mut whole: Option<VideoInfo> = None;
+    let mut parts = Vec::new();
+    for input in inputs {
+        let info = probe(input)?;
+        // The length only matters for finding the start of the next chapter.
+        let frames = match info.frames {
+            Some(n) => n,
+            None if inputs.len() == 1 => u64::MAX,
+            None => return Err(Error::Unsupported("a chapter has no frame count".into())),
+        };
+        parts.push((input.clone(), frames));
+        whole = Some(match whole {
+            None => info,
+            Some(w) if (w.width, w.height, &w.fps) == (info.width, info.height, &info.fps) => {
+                VideoInfo { frames: w.frames.zip(info.frames).map(|(a, b)| a + b), ..w }
+            }
+            Some(_) => {
+                return Err(Error::Unsupported("the chapters have different formats".into()))
+            }
+        });
+    }
+    Ok((whole.ok_or_else(|| Error::Unsupported("no recording given".into()))?, parts))
+}
+
 /// Checks that two recordings belong together and returns their format.
-fn probe_pair(front: &Input, back: &Input) -> Result<VideoInfo> {
-    let (mut info, other) = (probe(front)?, probe(back)?);
+///
+/// Each lens writes to its own card, so the two may be split into chapters at
+/// different points. They are joined separately and matched frame by frame.
+fn probe_pair(front: &[Input], back: &[Input]) -> Result<(VideoInfo, Parts, Parts)> {
+    let ((mut info, front), (other, back)) = (probe_parts(front)?, probe_parts(back)?);
     if (info.width, info.height, &info.fps) != (other.width, other.height, &other.fps) {
         return Err(Error::Unsupported("the two recordings have different formats".into()));
     }
     info.frames = info.frames.zip(other.frames).map(|(a, b)| a.min(b));
-    Ok(info)
+    Ok((info, front, back))
+}
+
+/// Format of a whole recording, and the total number of frames of each lens.
+pub fn probe_recording(front: &[Input], back: &[Input]) -> Result<(VideoInfo, [u64; 2])> {
+    let (info, front, back) = probe_pair(front, back)?;
+    let total = |parts: &Parts| parts.iter().fold(0u64, |sum, p| sum.saturating_add(p.1));
+    Ok((info, [total(&front), total(&back)]))
 }
 
 type Frame = [Plane; 3];
@@ -137,17 +177,12 @@ fn plane_sizes((w, h): (usize, usize)) -> [(usize, usize); 3] {
     [(w, h), half, half]
 }
 
-/// Decodes on its own thread, a few frames ahead.
-fn decode(
-    input: &Input,
-    info: &VideoInfo,
-    first: u64,
-    limit: Option<u64>,
-) -> Result<Receiver<Result<Frame>>> {
+/// Starts FFmpeg on one chapter.
+fn decoder(input: &Input, fps: &str, first: u64, limit: Option<u64>) -> Result<Child> {
     let mut c = ffmpeg("ffmpeg");
     if first > 0 {
         // Aim between two frames, so that rounding can't pick the wrong one.
-        let at = (first as f64 - 0.5) * frame_seconds(&info.fps)?;
+        let at = (first as f64 - 0.5) * frame_seconds(fps)?;
         c.args(["-ss", &format!("{at:.6}")]);
     }
     c.arg("-i").arg(&input.0);
@@ -158,29 +193,71 @@ fn decode(
         c.args(["-frames:v", &n.to_string()]);
     }
     c.args(["-f", "rawvideo", "pipe:1"]);
-    let mut child = start(c)?;
-    let mut pipe = child.stdout.take().expect("stdout is piped");
-    let size = (info.width, info.height);
+    start(c)
+}
+
+/// Decodes all chapters in a row on a separate thread, a few frames ahead.
+fn decode(
+    parts: &Parts,
+    info: &VideoInfo,
+    mut first: u64,
+    mut limit: Option<u64>,
+) -> Receiver<Result<Frame>> {
+    let (parts, size, fps) = (parts.clone(), (info.width, info.height), info.fps.clone());
     let (tx, rx) = sync_channel(3);
     thread::spawn(move || {
-        loop {
-            let mut frame = plane_sizes(size).map(|(w, h)| Plane::new(w, h, 0));
-            let read = frame.iter_mut().try_for_each(|p| pipe.read_exact(&mut p.data));
-            if read.is_err() {
-                // Either the end of the video or a decoder failure.
-                if !child.wait().is_ok_and(|s| s.success()) {
-                    let _ = tx.send(Err(Error::Ffmpeg("decoding failed".into())));
-                }
+        for (input, frames) in parts {
+            if first >= frames {
+                first -= frames;
+                continue;
+            }
+            if limit == Some(0) {
                 return;
             }
-            if tx.send(Ok(frame)).is_err() {
-                break; // the receiver has stopped early
+            let mut child = match decoder(&input, &fps, first, limit) {
+                Ok(child) => child,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            first = 0;
+            let mut pipe = child.stdout.take().expect("stdout is piped");
+            loop {
+                let mut frame = plane_sizes(size).map(|(w, h)| Plane::new(w, h, 0));
+                if frame.iter_mut().try_for_each(|p| pipe.read_exact(&mut p.data)).is_err() {
+                    break; // the end of the chapter or a decoder failure
+                }
+                if tx.send(Ok(frame)).is_err() {
+                    // The receiver has stopped early.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                limit = limit.map(|n| n.saturating_sub(1));
+            }
+            if !child.wait().is_ok_and(|s| s.success()) {
+                let _ = tx.send(Err(Error::Ffmpeg("decoding failed".into())));
+                return;
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
     });
-    Ok(rx)
+    rx
+}
+
+/// Adds a recording as an input whose chapters play in a row.
+fn add_input(c: &mut Command, inputs: &[Input]) {
+    if let [single] = inputs {
+        c.arg("-i").arg(&single.0);
+        return;
+    }
+    let mut list = OsString::from("data:text/plain,ffconcat version 1.0\n");
+    for input in inputs {
+        let name = input.0.to_string_lossy().replace('\'', "'\\''");
+        list.push(format!("file '{name}'\n"));
+    }
+    c.args(["-f", "concat", "-safe", "0", "-protocol_whitelist", "file,data,http,tcp", "-i"]);
+    c.arg(list);
 }
 
 /// Turns a frame rate like `30000/1001` into the length of a frame.
@@ -210,14 +287,14 @@ impl<'a> Stitcher<'a> {
         if job.size.0 == 0 || job.size.1 == 0 || job.size.0 % 2 != 0 || job.size.1 % 2 != 0 {
             return Err(Error::Unsupported("the output size must be even".into()));
         }
-        let info = probe_pair(&job.front, &job.back)?;
+        let (info, front, back) = probe_pair(&job.front, &job.back)?;
         let src = (info.width, info.height);
         Ok(Self {
             seconds_per_frame: frame_seconds(&info.fps)?,
             maps: None,
             exposure: job.match_exposure.then(|| ExposureMatcher::new(cal, src)),
-            front: decode(&job.front, &info, job.first, job.limit)?,
-            back: decode(&job.back, &info, job.first, job.limit)?,
+            front: decode(&front, &info, job.first, job.limit),
+            back: decode(&back, &info, job.first, job.limit),
             done: 0,
             job,
             cal,
@@ -290,12 +367,12 @@ fn encoder(job: &Job, how: &Encoding, info: &VideoInfo, total: Option<u64>) -> R
     if job.first > 0 {
         c.args(["-ss", &format!("{:.6}", job.first as f64 * seconds)]);
     }
-    // `-shortest` alone lets some extra sound through.
-    if let Some(n) = total {
-        c.args(["-t", &format!("{:.6}", n as f64 * seconds)]);
-    }
-    c.arg("-i").arg(&job.front.0);
+    add_input(&mut c, &job.front);
     c.args(["-map", "0:v:0", "-map", "1:a:0?", "-shortest"]);
+    // Copied sound can start before the wanted point, by seconds with several
+    // chapters, and run on after the end. Drop what lies outside.
+    let end = total.map_or(String::new(), |n| format!("+gte(pts*tb\\,{:.6})", n as f64 * seconds));
+    c.args(["-bsf:a", &format!("noise=drop=lt(pts*tb\\,-0.011){end}")]);
     // Location, time and camera details stay behind.
     c.args(["-map_metadata", "-1", "-map_chapters", "-1", "-c:a", "copy"]);
     // Players handle limited range more reliably.
@@ -415,18 +492,18 @@ pub fn still(job: &Job, cal: &Calibration) -> Result<Vec<u8>> {
 }
 
 /// Measures the seam correction from frames spread over a recording.
-pub fn measure_seam(front: &Input, back: &Input, cal: &Calibration) -> Result<Option<SeamFit>> {
+pub fn measure_seam(front: &[Input], back: &[Input], cal: &Calibration) -> Result<Option<SeamFit>> {
     const FRAMES: u64 = 8;
-    let info = probe_pair(front, back)?;
+    let (info, front, back) = probe_pair(front, back)?;
     let total = info.frames.unwrap_or(1).max(1);
     let count = FRAMES.min(total);
     // All at once, as most of the time goes into starting and seeking.
     let started = (0..count)
         .map(|i| {
             let at = (2 * i + 1) * total / (2 * count);
-            Ok((decode(front, &info, at, Some(1))?, decode(back, &info, at, Some(1))?))
+            (decode(&front, &info, at, Some(1)), decode(&back, &info, at, Some(1)))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     let mut pairs = Vec::new();
     for (f, b) in started {
         if let (Ok(f), Ok(b)) = (f.recv(), b.recv()) {

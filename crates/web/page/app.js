@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { GpuExport, canExport } from './export.js';
+import { GpuExport, canExport, joinChapters } from './export.js';
 import { Matcher, Pair, View, follow, fromView, lensTurns, multiply } from './view.js';
 
 const $ = id => document.getElementById(id);
@@ -135,10 +135,12 @@ function addFiles(list) {
     if (!name || known.has(`${file.name}/${file.size}/${file.lastModified}`)) continue;
     const id = register(file);
     added.push([id, file.size]);
-    const key = `${name.number}/${name.part}/${name.extra}`;
+    const key = `${name.number}/${name.extra}`;
     let entry = clips.find(c => c.key === key);
-    if (!entry) clips.push(entry = { key, ...name, video: [], small: [] });
-    entry[name.small ? 'small' : 'video'][name.side] = id;
+    if (!entry) clips.push(entry = { key, number: name.number, extra: name.extra, video: [[], []], small: [[], []] });
+    const chapters = entry[name.small ? 'small' : 'video'][name.side];
+    if (chapters[name.part]) entry.twice = true;
+    else chapters[name.part] = id;
   }
   if (added.length) send({ type: 'files', files: added });
   clips.sort((a, b) => a.key.localeCompare(b.key));
@@ -146,22 +148,43 @@ function addFiles(list) {
   showClips();
 }
 
-const title = c => `Clip ${c.number}${c.part ? `, part ${c.part + 1}` : ''}`;
+const title = c => `Clip ${c.number}`;
+const present = list => list.filter(Boolean);
+/** Small copies are only useful if there is one for every chapter. */
+const hasSmall = c => [0, 1].every(i => c.video[i].every((v, n) => !v || c.small[i][n]));
+
+/** What is wrong with a clip's files, or nothing. */
+function trouble(c) {
+  if (c.twice) return 'Two different files have the same name. Add one folder at a time.';
+  const lost = [];
+  ['front', 'back'].forEach((name, i) => {
+    const list = c.video[i];
+    if (!present(list).length) return lost.push(`the ${name} .MP4`);
+    const first = list.findIndex(Boolean);
+    for (let n = first; n < list.length; n++) if (!list[n]) lost.push(`${name} chapter ${n + 1}`);
+  });
+  const starts = c.video.map(list => list.findIndex(Boolean));
+  if (!lost.length && starts[0] !== starts[1]) {
+    lost.push(`${starts[0] > starts[1] ? 'front' : 'back'} chapter ${Math.min(...starts) + 1}`);
+  }
+  return lost.length ? `Missing: ${lost.join(', ')}` : '';
+}
 
 function showClips() {
   $('clips').replaceChildren(...clips.map(c => {
-    const missing = ['front', 'back'].filter((_, i) => !c.video[i]);
+    const wrong = trouble(c), count = present(c.video[0]).length, first = c.video[0].findIndex(Boolean);
     const item = document.createElement('li');
     const text = document.createElement('span');
     const detail = document.createElement('small');
     text.textContent = title(c);
-    detail.textContent = missing.length ? `The ${missing.join(' and ')} .MP4 is missing`
-      : [c.extra.replace(/^[-_. ]+/, ''), c.small[0] && c.small[1] ? 'with preview files' : 'no .LRV preview files']
-        .filter(Boolean).join(', ');
+    detail.textContent = wrong || [
+      c.extra.replace(/^[-_. ]+/, ''), count > 1 && `${count} chapters`, first > 0 && `starts at chapter ${first + 1}`,
+      hasSmall(c) ? 'with preview files' : 'no .LRV preview files',
+    ].filter(Boolean).join(', ');
     text.append(detail);
     const button = document.createElement('button');
     button.textContent = 'Open';
-    button.disabled = missing.length > 0;
+    button.disabled = Boolean(wrong);
     button.onclick = () => open(c);
     item.append(text, button);
     return item;
@@ -204,13 +227,13 @@ function open(c) {
 }
 
 function requestOpen() {
-  const small = clip.small[0] && clip.small[1];
+  const small = clip.small.map(present), video = clip.video.map(present);
   note('Reading the recordings…');
   $('calibration').hidden = true;
   send({
-    type: 'open', turn, front: clip.video[0], back: clip.video[1],
-    preview: small ? clip.small : clip.video,
-    calibration: [calibrationFile, ...(small ? clip.small : [])].filter(Boolean),
+    type: 'open', turn, front: video[0], back: video[1],
+    preview: hasSmall(clip) ? small : video,
+    calibration: [calibrationFile, ...small.flat()].filter(Boolean),
   });
 }
 
@@ -241,10 +264,10 @@ function opened(m) {
   $('full').disabled = false;
   showSeam();
   showClock();
-  const small = clip.small[0] && clip.small[1];
-  const chosen = (small ? clip.small : clip.video).map(id => files.get(id));
+  if (m.apart > 1) problem(`The front and back recordings differ in length by ${clock(m.apart)}. Is a chapter missing at the end? Only the part that both have is used.`);
+  const chosen = (hasSmall(clip) ? clip.small : clip.video).map(list => present(list).map(id => files.get(id)));
   if (view) {
-    pair = new Pair(chosen, m.previews.map(p => p.start), (i, video) => {
+    pair = new Pair(chosen, m.previews, (i, video) => {
       view.upload(i, video);
       if (i === 0 && pair?.playing) {
         $('time').value = currentFrame();
@@ -259,7 +282,7 @@ function opened(m) {
       note('');
       $('play').disabled = false;
       mine.seek(0);
-      mine.videos[0].onended = () => { mine.pause(); $('play').textContent = 'Play'; };
+      mine.onEnd = () => { mine.pause(); $('play').textContent = 'Play'; };
       dirty = true;
     }, e => { if (mine === pair) { note(''); problem(e.message); } });
   }
@@ -388,11 +411,12 @@ function draw() {
   const frames = [currentFrame(), frameAt(pair.times[1])];
   const turns = lensTurns(info.lenses, poses, frames, wanted, s.back_adjust);
   if (!s.match_exposure) light = matchedAt = null;
-  else if (matchedAt !== frames[0]) {
-    // After a jump, start afresh instead of drifting to the new brightness.
-    if (matchedAt === null || Math.abs(frames[0] - matchedAt) > 8 || !pair.playing) matcher.reset();
+  else if (matchedAt?.join() !== frames.join() && Math.abs(frames[0] - frames[1]) < 3) {
+    // Only compare pictures that belong together: after a jump, one lens shows
+    // its new frame before the other. Then start afresh instead of drifting.
+    if (!matchedAt || Math.abs(frames[0] - matchedAt[0]) > 8 || !pair.playing) matcher.reset();
     light = matcher.update(view.measure(info.lenses, s.back_adjust));
-    matchedAt = frames[0];
+    matchedAt = frames;
   }
   const flat = mode() === 'flat';
   view.fit();
@@ -400,6 +424,9 @@ function draw() {
     fov: flat ? s.flat_fov : map ? 0 : look.fov, feather: s.feather, aspect: flat ? 16 / 9 : map ? 2 : 0, light,
   });
 }
+
+/** Aims for the middle of a frame, so that rounding can't show its neighbour. */
+const seekFrame = frame => pair?.seek((frame + 0.5) * info.seconds_per_frame);
 
 const note = text => { $('stage-note').textContent = text; };
 
@@ -445,7 +472,7 @@ async function showStill() {
 function togglePlay() {
   if (!pair) return;
   hideStill();
-  if (!pair.playing && currentFrame() >= cut[1] - 1) pair.seek(cut[0] * info.seconds_per_frame);
+  if (!pair.playing && currentFrame() >= cut[1] - 1) seekFrame(cut[0]);
   if (pair.playing) pair.pause();
   else pair.play().catch(e => problem(e.message));
   $('play').textContent = pair.playing ? 'Pause' : 'Play';
@@ -526,7 +553,7 @@ function goTo(key) {
   if (pair?.playing) togglePlay();
   hideStill();
   $('time').value = key.frame;
-  pair?.seek(key.frame * info.seconds_per_frame);
+  seekFrame(key.frame);
   showClock();
 }
 
@@ -549,7 +576,7 @@ function saveSettings() {
   };
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-  link.download = `fusion_${clip.number}${clip.part ? `_part${clip.part + 1}` : ''}_settings.json`;
+  link.download = `fusion_${clip.number}_settings.json`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 10000);
 }
@@ -605,8 +632,7 @@ function showProgress({ done, total, seconds }) {
 }
 
 function exportName() {
-  const part = clip.part ? `_part${clip.part + 1}` : '';
-  return `fusion_${clip.number}${part}_${mode()}.mp4`;
+  return `fusion_${clip.number}_${mode()}.mp4`;
 }
 
 function download(kind, name) {
@@ -640,13 +666,15 @@ async function startExport() {
 
 async function exportOnGpu(options, name) {
   const wanted = settings();
+  const video = clip.video.map(present);
+  const joined = async (ids, kind) => joinChapters(await Promise.all(ids.map(id => getIndex(id, kind))));
   const [indexes, audio, orientation] = await Promise.all([
-    Promise.all(clip.video.map(id => getIndex(id, 'video'))),
-    getIndex(clip.video[0], 'audio'),
+    Promise.all(video.map(ids => joined(ids, 'video'))),
+    joined(video[0], 'audio'),
     wanted.steady ? ask('track', wanted.steady).then(a => a.arrayBuffer()).then(d => new Float32Array(d)) : null,
   ]);
   const job = new GpuExport({
-    files: clip.video.map(id => files.get(id)), indexes, audio, info, poses: orientation,
+    files: video.map(ids => ids.map(id => files.get(id))), indexes, audio, info, poses: orientation,
     settings: wanted, options, name,
   }, { ask, send, socket, download: n => download('assemble', n) }, (done, total, seconds) => {
     if (performance.now() - (job.shown || 0) < 300) return;
@@ -697,9 +725,9 @@ $('mute').onclick = () => {
   const on = $('mute').getAttribute('aria-pressed') !== 'true';
   $('mute').setAttribute('aria-pressed', on);
   $('mute').textContent = on ? 'Unmute' : 'Mute';
-  if (pair) pair.videos[0].muted = on;
+  if (pair) pair.muted = on;
 };
-$('time').oninput = () => { hideStill(); pair?.seek(num('time') * info.seconds_per_frame); showClock(); };
+$('time').oninput = () => { hideStill(); seekFrame(num('time')); showClock(); };
 $('full').onclick = showStill;
 $('cut-start').onclick = () => { cut = [currentFrame(), Math.max(cut[1], currentFrame() + 1)]; showCut(); };
 $('cut-end').onclick = () => { cut = [Math.min(cut[0], currentFrame()), currentFrame() + 1]; showCut(); };

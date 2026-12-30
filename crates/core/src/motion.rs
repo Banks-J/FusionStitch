@@ -49,6 +49,18 @@ impl Motion {
         Self::from_payloads(&payloads)
     }
 
+    /// Adds a later chapter, which starts at `start` seconds in the whole video.
+    ///
+    /// Every chapter is aligned with its own video first, so it doesn't matter
+    /// whether the camera's clock runs on between them.
+    pub fn append(&mut self, chapter: Self, start: f64) {
+        for (all, new) in [(&mut self.gyro, chapter.gyro), (&mut self.accel, chapter.accel)] {
+            let last = all.last().map_or(f64::MIN, |r| r.time);
+            let shifted = new.into_iter().map(|r| Reading { time: r.time + start, ..r });
+            all.extend(shifted.filter(|r| r.time > last));
+        }
+    }
+
     /// Takes (time in the video, GPMF data) pairs.
     pub fn from_payloads(payloads: &[(f64, Vec<u8>)]) -> Result<Self> {
         let (mut gyro, mut accel) = (Vec::new(), Vec::new());

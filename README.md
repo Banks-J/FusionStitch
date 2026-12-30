@@ -11,7 +11,8 @@ back recordings of a GoPro Fusion into 360° or ordinary flat video.
 Start the container with the command from the latest release, then open
 <http://localhost:8080>. Firefox and Chromium-based browsers work.
 
-1. Drop in the front and back recordings, or the whole folder. Include the `.LRV`
+1. Drop in the front and back recordings, or the whole folder. The chapters of a long
+   recording are joined. Include the `.LRV`
    files for a smoother preview.
 2. Choose 360 or flat video, the direction to face, and how steady it should be.
 3. Optionally trim the clip, and add keyframes to change the direction along the way.
@@ -28,7 +29,6 @@ asks for any uncut recording from the same camera.
 
 ## Not there yet
 
-- Joining the chapters of long recordings
 - Use from another computer, which needs a login
 - Photos, spatial audio, rolling shutter correction, and alignment of objects
   close to the seam

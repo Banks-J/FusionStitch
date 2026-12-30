@@ -48,8 +48,8 @@ fn encoding() -> Encoding {
 
 fn job(paths: &[std::path::PathBuf; 3], size: (usize, usize)) -> Job {
     Job {
-        front: Input::file(&paths[0]),
-        back: Input::file(&paths[1]),
+        front: vec![Input::file(&paths[0])],
+        back: vec![Input::file(&paths[1])],
         view: View::default(),
         size,
         match_exposure: true,
@@ -100,6 +100,38 @@ fn stitches_and_matches_exposure() {
     let apart = out.iter().zip(&again).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>();
     assert!(apart / (again.len() as f64) < 0.5);
     assert!(video::still(&late, &cal).unwrap().starts_with(&[0xff, 0xd8]));
+
+    // Each lens in chapters that are split at different points.
+    let cal_again = &cal;
+    let split = |path: &Path, name: &str, at: usize| -> Vec<Input> {
+        let piece = |range: &str, end: &str| {
+            let out = dir.join(format!("{name}-{range}.mp4"));
+            let filter = format!("select='{end}',setpts=N/30/TB");
+            let status = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-i"])
+                .arg(path)
+                .args(["-vf", &filter, "-c:v", "libx264", "-qp", "4", "-preset", "ultrafast"])
+                .args(["-pix_fmt", "yuvj420p", "-r", "30"])
+                .arg(&out)
+                .status();
+            assert!(status.unwrap().success());
+            Input::file(&out)
+        };
+        vec![piece("a", &format!("lt(n,{at})")), piece("b", &format!("gte(n,{at})"))]
+    };
+    let chapters = Job {
+        front: split(&paths[0], "front", 5),
+        back: split(&paths[1], "back", 7),
+        first: 2,
+        limit: Some(9),
+        ..job.clone()
+    };
+    let joined = dir.join("joined.mp4");
+    let to_file = Output::File(joined.clone());
+    let done = video::stitch(&chapters, &encoding(), cal_again, to_file, |_, _| true).unwrap();
+    assert_eq!(done, 9);
+    let info = video::probe_recording(&chapters.front, &chapters.back).unwrap();
+    assert_eq!((info.0.frames, info.1), (Some(12), [12, 12]));
 
     // The same packets once more, as when the browser encodes the video.
     let (moov, _) = mp4::read_moov(&mut std::fs::File::open(&streamed).unwrap()).unwrap();

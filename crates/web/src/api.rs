@@ -53,12 +53,13 @@ fn clip(session: &Session) -> Result<Arc<Clip>, Failure> {
 
 #[derive(Deserialize)]
 pub struct Open {
-    front: u32,
-    back: u32,
+    /// Chapters of each lens, in order.
+    front: Vec<u32>,
+    back: Vec<u32>,
     /// Files that may hold the lens calibration, best first.
     calibration: Vec<u32>,
     /// Files the page plays as a preview.
-    preview: [u32; 2],
+    preview: [Vec<u32>; 2],
     /// Counts up, so that the page can ignore answers about an earlier clip.
     turn: u32,
 }
@@ -88,37 +89,63 @@ pub fn open(session: &Arc<Session>, port: u16, open: Open) {
 type OpenResult = Result<Option<(Clip, Value)>, Box<dyn std::error::Error>>;
 
 fn read_clip(session: &Arc<Session>, port: u16, open: &Open) -> OpenResult {
-    let input = |file: u32| Input::local_url(port, &format!("src/{}/{file}", session.token));
-    let (front, back) = (input(open.front), input(open.back));
-    let info = video::probe(&front)?;
-    let other = video::probe(&back)?;
-    if (info.width, info.height, &info.fps) != (other.width, other.height, &other.fps) {
-        return Err("the front and back recordings have different formats".into());
-    }
+    let inputs = |files: &[u32]| -> Vec<Input> {
+        let url = |f: &u32| Input::local_url(port, &format!("src/{}/{f}", session.token));
+        files.iter().map(url).collect()
+    };
+    let (front, back) = (inputs(&open.front), inputs(&open.back));
+    let (info, totals) = video::probe_recording(&front, &back)?;
     let Some(calibration) = open
         .calibration
         .iter()
-        .chain([&open.front, &open.back])
+        .chain(&open.front)
+        .chain(&open.back)
         .find_map(|f| Calibration::read(&mut session.open(*f).ok()?).ok())
     else {
         return Ok(None);
     };
-    let timing = |file: u32| -> Result<(f64, f64), Box<dyn std::error::Error>> {
-        let (moov, _) = mp4::read_moov(&mut session.open(file)?)?;
-        Ok(mp4::video_timing(&moov)?)
+    // Start, length and position in the whole video of every chapter.
+    type Timings = Vec<(f64, f64, f64)>;
+    let timings = |files: &[u32]| -> Result<Timings, Box<dyn std::error::Error>> {
+        let (mut out, mut position) = (Vec::new(), 0.);
+        for file in files {
+            let (moov, _) = mp4::read_moov(&mut session.open(*file)?)?;
+            let (start, length) = mp4::video_timing(&moov)?;
+            out.push((start, length, position));
+            position += length;
+        }
+        Ok(out)
     };
-    let (start, length) = timing(open.front)?;
-    let previews = [timing(open.preview[0])?, timing(open.preview[1])?]
-        .map(|(s, length)| json!({"start": s - start, "length": length}));
-    let motion = Motion::read(&mut session.open(open.front)?).ok();
-    let frames = info.frames.zip(other.frames).map(|(a, b)| a.min(b));
-    let frames = frames.unwrap_or((length / video::frame_seconds(&info.fps)?) as u64);
+    let lenses_of = [timings(&open.front)?, timings(&open.back)?];
+    // Motion data is a help, not a must. A chapter without it ends the data.
+    let mut motion: Option<Motion> = None;
+    for (file, (_, _, position)) in open.front.iter().zip(&lenses_of[0]) {
+        let Ok(chapter) = Motion::read(&mut session.open(*file)?) else { break };
+        match &mut motion {
+            Some(all) => all.append(chapter, *position),
+            None => motion = Some(chapter),
+        }
+    }
+    let mut previews = Vec::new();
+    for (files, full) in open.preview.iter().zip(&lenses_of) {
+        let small = timings(files)?;
+        // Positions come from the full recordings, as small copies can be cut
+        // differently.
+        let side = small.iter().zip(full).map(|((start, length, _), (begin, _, position))| {
+            json!({"start": start - begin, "length": length, "position": position})
+        });
+        previews.push(side.collect::<Vec<_>>());
+    }
+    let step = video::frame_seconds(&info.fps)?;
+    let frames =
+        info.frames.unwrap_or((lenses_of[0].iter().map(|t| t.1).sum::<f64>() / step) as u64);
     let message = json!({
         "type": "opened",
         "width": info.width,
         "height": info.height,
-        "seconds_per_frame": video::frame_seconds(&info.fps)?,
+        "seconds_per_frame": step,
         "frames": frames,
+        "apart": totals[0].abs_diff(totals[1]) as f64 * step,
         "has_motion": motion.is_some(),
         "previews": previews,
         "lenses": lenses(&calibration, info.width, info.height),

@@ -193,7 +193,7 @@ fn stitch(a: StitchArgs) -> Result<(), Box<dyn Error>> {
     let mut cal = Calibration::read(&mut File::open(source)?).map_err(|e| {
         format!("{e}\nUse --calibration with an original recording from the same camera.")
     })?;
-    let (front, back) = (Input::file(&a.front), Input::file(&a.back));
+    let (front, back) = (vec![Input::file(&a.front)], vec![Input::file(&a.back)]);
     if let Some(angles) = a.back_adjust {
         cal.back_adjust_deg = angles;
     } else if let Some(fit) = video::measure_seam(&front, &back, &cal)? {

@@ -22,7 +22,12 @@ run --entrypoint sh "$image" -euc '
     echo "$info" | grep -qi "projection=equirectangular"
     echo "$info" | grep -q "nb_read_frames=30"
     echo "$codec: ok"
-  done'
+  done
+  # The filter that trims copied sound (see video.rs).
+  ffmpeg -v error -f lavfi -i sine=d=3 -c:a aac -y /tmp/a.mp4
+  ffmpeg -v error -i /tmp/a.mp4 -c copy -bsf:a "noise=drop=lt(pts*tb\,-0.011)+gte(pts*tb\,1.0)" -y /tmp/b.mp4
+  length=$(ffprobe -v error -show_entries format=duration -of csv=p=0 /tmp/b.mp4)
+  case "$length" in 1.0*) echo "sound: ok" ;; *) echo "sound length $length"; exit 1 ;; esac'
 
 # The web interface has to start, answer local requests only, and stop cleanly.
 id=$("${ENGINE:-docker}" run -d --rm --read-only --cap-drop ALL \

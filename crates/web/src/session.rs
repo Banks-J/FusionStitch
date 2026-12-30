@@ -32,8 +32,8 @@ const KEPT: usize = 48;
 
 /// An opened pair of recordings.
 pub struct Clip {
-    pub front: Input,
-    pub back: Input,
+    pub front: Vec<Input>,
+    pub back: Vec<Input>,
     pub calibration: Calibration,
     pub motion: Option<Motion>,
     pub fps: String,

@@ -47,6 +47,17 @@ Each lens is corrected by half. The curve leaves black and white unchanged, sinc
 a plain multiplication turns blown-out areas grey in one lens. Detail lost to
 white in one lens can't be recovered, so a visible edge can remain there.
 
+## Chapters
+
+The camera splits long recordings. Each lens writes to its own card, so the two may
+be split at different points. Chapters are therefore joined for each lens separately,
+and the lenses are matched frame by frame afterwards. Motion data is aligned with the
+video of its own chapter, so it doesn't matter whether the camera's clock runs on.
+
+This was built without a real long recording. It was tested on one clip cut into
+chapters at different points per lens: the result matched the uncut clip, including
+the sound. It assumes that no frames are lost between chapters.
+
 ## Container
 
 - Recordings stay on the browser's machine. The page sends the parts the backend

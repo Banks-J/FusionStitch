@@ -276,97 +276,153 @@ export function lensTurns(lenses, poses, frames, wanted, backAdjust) {
   });
 }
 
-/** Plays the front and back videos in step. Times are on the front recording's clock. */
-export class Pair {
-  constructor(files, starts, onFrame) {
-    this.times = [null, null];
-    this.shift = [0, 0];
-    this.onFrame = onFrame;
-    this.closed = false;
-    this.videos = files.map((file, i) => {
-      const video = document.createElement('video');
-      video.muted = i === 1;
-      video.playsInline = true;
-      video.preload = 'auto';
-      // The type has to be given, as .LRV means nothing to a browser.
-      video.src = URL.createObjectURL(file.slice(0, file.size, 'video/mp4'));
-      return video;
+/** One lens: plays its chapters in a row with a single video element. */
+class Side {
+  /** `chapters`: start, length and position in the whole video, in seconds. */
+  constructor(files, chapters, muted, onFrame) {
+    Object.assign(this, { files, chapters, onFrame, time: null, chapter: -1, wanted: false, closed: false });
+    const video = this.video = document.createElement('video');
+    video.muted = muted;
+    video.playsInline = true;
+    video.preload = 'auto';
+    this.ready = new Promise((done, fail) => {
+      this.first = done;
+      video.onerror = () => {
+        if (!this.closed) fail(Error('This browser can\'t play the preview (H.264 video). Exports still work.'));
+      };
     });
-    this.ready = Promise.all(this.videos.map((video, i) => new Promise((done, fail) => {
-      video.onerror = () => fail(Error('This browser can\'t play the preview (H.264 video). Exports still work.'));
-      this.watch(video, i, first => {
-        // Cut files may start late. Some browsers count that gap, others skip it.
-        this.shift[i] = starts[i] > 0.02 && first < starts[i] / 2 ? starts[i] : 0;
-        done();
-      });
-    })));
+    video.onended = () => {
+      if (this.chapter + 1 < this.files.length) this.load(this.chapter + 1, 0);
+      else this.onEnd?.();
+    };
+    this.load(0, 0);
+    this.watch();
   }
 
-  watch(video, i, onFirst) {
-    let first = onFirst;
-    const take = time => {
-      if (this.closed) return;
-      // The picture can be newer than the announced one. Stabilisation needs the
-      // exact time, which a captured frame carries. Firefox always says 0 here.
-      let frame = null;
-      try { frame = new VideoFrame(video); } catch { /* not supported here */ }
-      const exact = frame && frame.timestamp / 1e6;
-      if (exact > 0 && Math.abs(exact - time) < 0.2) time = exact;
-      if (first) { first(time); first = null; }
-      this.times[i] = time + this.shift[i];
-      this.onFrame(i, frame || video);
-      frame?.close();
-      if (i === 0) this.align();
-    };
+  load(chapter, time) {
+    this.chapter = chapter;
+    if (this.video.src) URL.revokeObjectURL(this.video.src);
+    const file = this.files[chapter], { position, start } = this.chapters[chapter];
+    this.base = position;
+    // Cut files may start late. Some browsers count that gap, others skip it.
+    // The first frame tells which; until then, assume that it is skipped.
+    this.shift = start > 0.02 && !this.countsGap ? start : 0;
+    this.checkGap = start > 0.02 && time === 0;
+    // The type has to be given, as .LRV means nothing to a browser.
+    this.video.src = URL.createObjectURL(file.slice(0, file.size, 'video/mp4'));
+    if (time > 0) this.video.currentTime = Math.max(0, time - this.shift);
+    if (this.wanted) this.video.play().catch(() => {});
+  }
+
+  take(time) {
+    if (this.closed) return;
+    if (this.checkGap) {
+      this.countsGap = time >= this.chapters[this.chapter].start / 2;
+      if (this.countsGap) this.shift = 0;
+      this.checkGap = false;
+    }
+    // The picture can be newer than the announced one. Stabilisation needs the
+    // exact time, which a captured frame carries. Firefox always says 0 here.
+    let frame = null;
+    try { frame = new VideoFrame(this.video); } catch { /* not supported here */ }
+    const exact = frame && frame.timestamp / 1e6;
+    if (exact > 0 && Math.abs(exact - time) < 0.2) time = exact;
+    this.time = this.base + this.shift + time;
+    this.onFrame(frame || this.video);
+    frame?.close();
+    this.first();
+  }
+
+  watch() {
+    const video = this.video;
     if (video.requestVideoFrameCallback) {
       const next = (_, info) => {
-        take(info.mediaTime);
+        this.take(info.mediaTime);
         if (!this.closed) video.requestVideoFrameCallback(next);
       };
       video.requestVideoFrameCallback(next);
     } else {
       const tick = () => {
         if (this.closed) return;
-        if (video.readyState >= 2 && !video.paused) take(video.currentTime);
+        if (video.readyState >= 2 && !video.paused) this.take(video.currentTime);
         requestAnimationFrame(tick);
       };
-      video.onloadeddata = video.onseeked = () => take(video.currentTime);
+      video.onloadeddata = video.onseeked = () => this.take(video.currentTime);
       tick();
     }
   }
 
-  align() {
-    const [front, back] = this.videos;
-    if (front.paused || this.times[1] === null || back.seeking) return;
-    const behind = front.currentTime + this.shift[0] - back.currentTime - this.shift[1];
-    if (Math.abs(behind) > 0.4) back.currentTime += behind;
-    else back.playbackRate = Math.abs(behind) > 0.012 ? 1 + Math.max(-0.25, Math.min(0.25, behind * 2)) : 1;
-  }
+  /** Position in the whole video. */
+  get now() { return this.base + this.shift + this.video.currentTime; }
 
-  get playing() { return !this.videos[0].paused; }
+  get settled() { return this.video.readyState >= 2 && !this.video.seeking; }
 
   seek(time) {
-    this.videos.forEach((v, i) => { v.currentTime = Math.max(0, time - this.shift[i]); });
+    const after = this.chapters.findIndex(c => c.position > time + 1e-3);
+    const chapter = Math.min((after < 0 ? this.chapters.length : after) - 1, this.files.length - 1);
+    const inside = Math.max(0, time - this.chapters[chapter].position);
+    if (chapter !== this.chapter) this.load(chapter, inside);
+    else this.video.currentTime = Math.max(0, inside - this.shift);
   }
 
-  async play() {
-    this.videos[1].currentTime = Math.max(0, this.videos[0].currentTime + this.shift[0] - this.shift[1]);
-    await Promise.all(this.videos.map(v => v.play()));
+  play() {
+    this.wanted = true;
+    return this.video.play();
   }
 
   pause() {
-    this.videos.forEach(v => v.pause());
-    this.videos[1].playbackRate = 1;
-    this.seek(this.videos[0].currentTime + this.shift[0]);
+    this.wanted = false;
+    this.video.pause();
   }
 
   close() {
     this.closed = true;
-    for (const v of this.videos) {
-      v.pause();
-      URL.revokeObjectURL(v.src);
-      v.removeAttribute('src');
-      v.load();
-    }
+    this.pause();
+    URL.revokeObjectURL(this.video.src);
+    this.video.removeAttribute('src');
+    this.video.load();
   }
+}
+
+/** Plays the front and back videos in step. Times are on the front recording's
+ * clock. `files` and `chapters` hold a list for each lens. */
+export class Pair {
+  constructor(files, chapters, onFrame) {
+    this.sides = files.map((list, i) => new Side(list, chapters[i], i === 1, picture => {
+      onFrame(i, picture);
+      if (i === 0) this.align();
+    }));
+    this.ready = Promise.all(this.sides.map(s => s.ready));
+  }
+
+  get times() { return this.sides.map(s => s.time); }
+
+  align() {
+    const [front, back] = this.sides;
+    if (!front.wanted || back.time === null || !back.settled) return;
+    const behind = front.now - back.now, video = back.video;
+    if (Math.abs(behind) > 0.4) back.seek(front.now);
+    else video.playbackRate = Math.abs(behind) > 0.012 ? 1 + Math.max(-0.25, Math.min(0.25, behind * 2)) : 1;
+  }
+
+  get playing() { return this.sides[0].wanted; }
+
+  set onEnd(action) { this.sides[0].onEnd = action; }
+
+  set muted(on) { this.sides[0].video.muted = on; }
+
+  seek(time) { this.sides.forEach(s => s.seek(time)); }
+
+  async play() {
+    this.sides[1].seek(this.sides[0].now);
+    await Promise.all(this.sides.map(s => s.play()));
+  }
+
+  pause() {
+    this.sides.forEach(s => s.pause());
+    this.sides[1].video.playbackRate = 1;
+    this.seek(this.sides[0].now);
+  }
+
+  close() { this.sides.forEach(s => s.close()); }
 }

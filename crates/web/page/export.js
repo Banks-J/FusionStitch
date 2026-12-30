@@ -33,10 +33,29 @@ export async function canExport(options) {
 
 const wait = (target, event) => new Promise(done => target.addEventListener(event, done, { once: true }));
 
+/** Joins the indexes of a lens' chapters. Packets get their chapter's number. */
+export function joinChapters(indexes) {
+  if (indexes.some(i => !i)) return null;
+  const [{ scale, setup }] = indexes, packets = [];
+  let start = 0;
+  indexes.forEach((index, chapter) => {
+    if (index.scale !== scale || index.setup.join() !== setup.join()) {
+      throw Error('The chapters were recorded in different formats.');
+    }
+    let length = 0;
+    for (const [offset, size, time, duration, key] of index.packets) {
+      packets.push([offset, size, time + start, duration, key, chapter]);
+      length += duration;
+    }
+    start += length;
+  });
+  return { scale, setup, packets };
+}
+
 /** Hands out the frames of a recording one after another, from a given one on. */
 class Reader {
-  constructor(file, index, first) {
-    this.file = file;
+  constructor(files, index, first) {
+    this.files = files;
     // Frames are numbered in the order they are shown, packets in the order they
     // are stored. Decoding has to begin at a key frame before the first one.
     const times = index.packets.map(p => p[2]).sort((a, b) => a - b), from = times[first];
@@ -68,24 +87,24 @@ class Reader {
   wake() { this.waiting?.(); this.waiting = null; }
 
   /** Reads ahead in larger blocks, as single reads are slow. */
-  async bytes(offset, size) {
+  async bytes(offset, size, chapter) {
     const b = this.block;
-    if (!b || offset < b.at || offset + size > b.at + b.data.byteLength) {
-      const data = await this.file.slice(offset, offset + Math.max(size, 4 << 20)).arrayBuffer();
-      this.block = { at: offset, data };
+    if (!b || b.chapter !== chapter || offset < b.at || offset + size > b.at + b.data.byteLength) {
+      const data = await this.files[chapter].slice(offset, offset + Math.max(size, 4 << 20)).arrayBuffer();
+      this.block = { at: offset, data, chapter };
     }
     return new Uint8Array(this.block.data, offset - this.block.at, size);
   }
 
   async feed() {
-    for (const [offset, size, time, duration, key] of this.packets) {
+    for (const [offset, size, time, duration, key, chapter] of this.packets) {
       while (!this.closed && (this.decoder.decodeQueueSize > 8 || this.frames.length > 6)) {
         await (this.frames.length > 6 ? new Promise(done => { this.taken = done; }) : wait(this.decoder, 'dequeue'));
       }
       if (this.closed || this.failed) return;
       this.decoder.decode(new EncodedVideoChunk({
         type: key ? 'key' : 'delta', timestamp: Math.round(time / this.scale * 1e6),
-        duration: Math.round(duration / this.scale * 1e6), data: await this.bytes(offset, size),
+        duration: Math.round(duration / this.scale * 1e6), data: await this.bytes(offset, size, chapter),
       }));
     }
     await this.decoder.flush();
@@ -121,7 +140,7 @@ const MATRICES = { bt709: 1, bt470bg: 5, smpte170m: 6 };
 
 export class GpuExport {
   /**
-   * `job`: files, indexes, audio, info, poses, settings, options and name.
+   * `job`: files (chapters of each lens), indexes, audio, info, poses, settings, options and name.
    * `link`: ask, send, socket and download, which connect to the server.
    */
   constructor(job, link, onProgress) {
@@ -164,8 +183,8 @@ export class GpuExport {
     const at = this.audioAt;
     while (at.n < audio.packets.length && at.time < until) {
       // Neighbouring packets are read together where possible.
-      const [offset, size, , duration] = audio.packets[at.n];
-      await this.packet(true, true, duration, await files[0].slice(offset, offset + size).arrayBuffer());
+      const [offset, size, , duration, , chapter] = audio.packets[at.n];
+      await this.packet(true, true, duration, await files[0][chapter].slice(offset, offset + size).arrayBuffer());
       at.time += duration / audio.scale;
       at.n++;
     }
