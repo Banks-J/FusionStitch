@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Export on the graphics card: decodes, stitches and encodes in the browser. The
 // server only puts the finished packets into an MP4 download.
-import { Matcher, View, fromView, lensTurns } from './view.js';
+import { Matcher, View, follow, fromView, lensTurns } from './view.js';
 
 /** Codec names with the smallest level that allows the picture size. */
 function codecName(h265, width, height) {
@@ -33,11 +33,16 @@ export async function canExport(options) {
 
 const wait = (target, event) => new Promise(done => target.addEventListener(event, done, { once: true }));
 
-/** Hands out the frames of a recording one after another. */
+/** Hands out the frames of a recording one after another, from a given one on. */
 class Reader {
-  constructor(file, index) {
+  constructor(file, index, first) {
     this.file = file;
-    this.packets = index.packets;
+    // Frames are numbered in the order they are shown, packets in the order they
+    // are stored. Decoding has to begin at a key frame before the first one.
+    const times = index.packets.map(p => p[2]).sort((a, b) => a - b), from = times[first];
+    const start = index.packets.findLastIndex(p => p[4] && p[2] <= from);
+    this.packets = index.packets.slice(Math.max(0, start));
+    this.from = (from - index.packets[0][3] / 2) / index.scale * 1e6;
     this.scale = index.scale;
     this.next = 0;
     this.frames = [];
@@ -46,7 +51,11 @@ class Reader {
     const setup = new Uint8Array(index.setup);
     const hex = n => n.toString(16).padStart(2, '0');
     this.decoder = new VideoDecoder({
-      output: frame => { this.frames.push(frame); this.wake(); },
+      output: frame => {
+        if (this.closed || frame.timestamp < this.from) return frame.close();
+        this.frames.push(frame);
+        this.wake();
+      },
       error: e => { this.failed = e; this.wake(); },
     });
     this.decoder.configure({
@@ -144,7 +153,14 @@ export class GpuExport {
   async sound(until) {
     const { audio, files } = this.job;
     if (!audio) return;
-    this.audioAt ??= { n: 0, time: 0 };
+    if (!this.audioAt) {
+      // Leave out the sound before the first frame.
+      const { first } = this.job.settings, { scale, packets } = this.job.indexes[0];
+      const skip = first * packets[0][3] / scale;
+      let n = 0;
+      for (let time = 0; n < audio.packets.length && time + 0.01 < skip; n++) time += audio.packets[n][3] / audio.scale;
+      this.audioAt = { n, time: 0 };
+    }
     const at = this.audioAt;
     while (at.n < audio.packets.length && at.time < until) {
       // Neighbouring packets are read together where possible.
@@ -159,12 +175,11 @@ export class GpuExport {
     const { files, indexes, audio, info, poses, settings: s, options, name } = this.job;
     const { width, height, h265 } = options;
     const view = new View(new OffscreenCanvas(width, height));
-    const readers = files.map((f, i) => new Reader(f, indexes[i]));
+    const readers = files.map((f, i) => new Reader(f, indexes[i], s.first));
     const matcher = s.match_exposure ? new Matcher() : null;
-    const wanted = fromView(s.yaw, s.pitch, s.roll);
     // Whole frame durations, as the camera stores them.
     const { scale, packets } = indexes[0], duration = packets[0][3];
-    const total = Math.min(info.frames, ...indexes.map(i => i.packets.length));
+    const total = Math.min(s.frames, ...[info.frames, ...indexes.map(i => i.packets.length)].map(n => n - s.first));
     const seconds = duration / scale;
     let queue = Promise.resolve(), failed = null, sent = 0;
     const begin = performance.now();
@@ -205,8 +220,11 @@ export class GpuExport {
         if (frames.includes(null)) { frames.forEach(f => f?.close()); break; }
         frames.forEach((f, i) => { view.upload(i, f); f.close(); });
         const light = matcher?.update(view.measure(info.lenses, s.back_adjust));
-        view.draw(info.lenses, lensTurns(info.lenses, poses, [n, n], wanted, s.back_adjust), {
-          fov: s.flat_fov || 0, feather: s.feather, light, fine: true,
+        const frame = s.first + n;
+        const aim = s.keys.length ? follow(s.keys, frame) : { ...s, fov: s.flat_fov };
+        const wanted = fromView(aim.yaw, aim.pitch, aim.roll);
+        view.draw(info.lenses, lensTurns(info.lenses, poses, [frame, frame], wanted, s.back_adjust), {
+          fov: s.flat_fov ? aim.fov : 0, feather: s.feather, light, fine: true,
         });
         const picture = new VideoFrame(view.canvas, {
           timestamp: Math.round(n * seconds * 1e6), duration: Math.round(seconds * 1e6),

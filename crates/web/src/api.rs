@@ -14,6 +14,7 @@ use axum::{
 };
 use bytes::Bytes;
 use fusionstitch_core::{
+    aim::Keyframe,
     calib::Calibration,
     geom::{Mat3, Projection},
     lens::Lens,
@@ -149,6 +150,15 @@ pub struct Steady {
     sync_ms: f64,
 }
 
+#[derive(Deserialize, Clone, Copy)]
+struct Key {
+    frame: u64,
+    yaw: f64,
+    pitch: f64,
+    roll: f64,
+    fov: f64,
+}
+
 /// Everything about the picture that can be set in the page.
 #[derive(Deserialize, Clone)]
 pub struct Look {
@@ -161,6 +171,11 @@ pub struct Look {
     back_adjust: [f64; 3],
     feather: f64,
     match_exposure: bool,
+    /// Directions at certain frames; replace the fixed one.
+    keys: Vec<Key>,
+    /// First frame and number of frames to export.
+    first: u64,
+    frames: u64,
 }
 
 fn limit(value: f64, low: f64, high: f64) -> f64 {
@@ -191,7 +206,22 @@ fn make_job(clip: &Clip, look: &Look, width: usize) -> (Job, Calibration) {
         back_adjust_deg: look.back_adjust.map(|v| limit(v, -10., 10.)),
         ..clip.calibration.clone()
     };
+    let mut keys: Vec<Keyframe> = look
+        .keys
+        .iter()
+        .map(|k| Keyframe {
+            frame: k.frame,
+            yaw: limit(k.yaw, -360., 360.),
+            pitch: limit(k.pitch, -90., 90.),
+            roll: limit(k.roll, -180., 180.),
+            fov: limit(k.fov, 20., 150.),
+        })
+        .collect();
+    keys.sort_by_key(|k| k.frame);
+    keys.dedup_by_key(|k| k.frame);
+    let first = look.first.min(clip.frames.saturating_sub(1));
     let job = Job {
+        keys,
         front: clip.front.clone(),
         back: clip.back.clone(),
         view: View {
@@ -206,8 +236,8 @@ fn make_job(clip: &Clip, look: &Look, width: usize) -> (Job, Calibration) {
         size: (width, height / 2 * 2),
         match_exposure: look.match_exposure,
         track: look.steady.as_ref().and_then(|s| make_track(clip, s)),
-        first: 0,
-        limit: None,
+        first,
+        limit: Some(look.frames.clamp(1, clip.frames.saturating_sub(first).max(1))),
     };
     (job, calibration)
 }

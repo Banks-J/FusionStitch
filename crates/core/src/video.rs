@@ -2,6 +2,7 @@
 //! Video in and out through FFmpeg. Frames travel over pipes, never via files.
 
 use crate::{
+    aim::{aim_at, Keyframe},
     calib::Calibration,
     exposure::ExposureMatcher,
     geom::Projection,
@@ -65,6 +66,8 @@ pub struct Job {
     pub match_exposure: bool,
     /// Steadies the view; `view.rotation` is then relative to the steadied one.
     pub track: Option<Track>,
+    /// Replaces the view's direction where given; has to be in order.
+    pub keys: Vec<Keyframe>,
     /// First frame to use.
     pub first: u64,
     /// Stop after this many frames.
@@ -236,8 +239,13 @@ impl<'a> Stitcher<'a> {
         }
         let (Ok(f), Ok(b)) = (self.front.recv(), self.back.recv()) else { return Ok(None) };
         let (f, b) = (f?, b?);
-        if self.job.track.is_some() || self.maps.is_none() {
+        let moving = self.job.track.is_some() || self.job.keys.len() > 1;
+        if moving || self.maps.is_none() {
             let mut view = self.job.view;
+            if let Some(aim) = aim_at(&self.job.keys, self.job.first + self.done) {
+                view.rotation = aim.rotation();
+                view.projection = aim.projection(view.projection);
+            }
             if let Some(track) = &self.job.track {
                 let time = (self.job.first + self.done) as f64 * self.seconds_per_frame;
                 view.rotation = track.rotation(time).mul(&view.rotation);
@@ -276,11 +284,15 @@ fn send(frame: &Frame, sink: &mut impl Write) -> Result<()> {
         .map_err(|_| Error::Ffmpeg("the export was stopped".into()))
 }
 
-fn encoder(job: &Job, how: &Encoding, info: &VideoInfo) -> Result<Command> {
+fn encoder(job: &Job, how: &Encoding, info: &VideoInfo, total: Option<u64>) -> Result<Command> {
     let mut c = raw_input(job.size, &info.fps);
     let seconds = frame_seconds(&info.fps)?;
     if job.first > 0 {
         c.args(["-ss", &format!("{:.6}", job.first as f64 * seconds)]);
+    }
+    // `-shortest` alone lets some extra sound through.
+    if let Some(n) = total {
+        c.args(["-t", &format!("{:.6}", n as f64 * seconds)]);
     }
     c.arg("-i").arg(&job.front.0);
     c.args(["-map", "0:v:0", "-map", "1:a:0?", "-shortest"]);
@@ -318,7 +330,7 @@ pub fn stitch(
     let mut frames = Stitcher::new(job, cal)?;
     let total = frames.total();
     let is_360 = job.view.projection == Projection::Equirectangular;
-    let mut c = encoder(job, how, &frames.info)?;
+    let mut c = encoder(job, how, &frames.info, total)?;
     let (mut child, writer, path) = match output {
         Output::File(path) => {
             c.args(["-f", "mp4"]).arg(Input::file(&path).0);

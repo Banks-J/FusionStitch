@@ -243,6 +243,7 @@ fn stitch(a: StitchArgs) -> Result<(), Box<dyn Error>> {
         size: (width, height),
         match_exposure: !a.no_exposure_match,
         track,
+        keys: Vec::new(),
         first: 0,
         limit: a.frames,
     };

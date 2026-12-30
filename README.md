@@ -14,7 +14,9 @@ Start the container with the command from the latest release, then open
 1. Drop in the front and back recordings, or the whole folder. Include the `.LRV`
    files for a smoother preview.
 2. Choose 360 or flat video, the direction to face, and how steady it should be.
-3. Export, on the graphics card for speed or on the processor for the best quality
+3. Optionally trim the clip, and add keyframes to change the direction along the way.
+   Settings can be saved to a file and loaded again.
+4. Export, on the graphics card for speed or on the processor for the best quality
    for its size. The video arrives as a download, with 360 metadata where it applies.
 
 Recordings are read from your computer as needed. FusionStitch writes nothing to
@@ -26,7 +28,6 @@ asks for any uncut recording from the same camera.
 
 ## Not there yet
 
-- Trimming, keyframes, and saving settings
 - Joining the chapters of long recordings
 - Use from another computer, which needs a login
 - Photos, spatial audio, rolling shutter correction, and alignment of objects

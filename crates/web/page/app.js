@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { GpuExport, canExport } from './export.js';
-import { Matcher, Pair, View, fromView, lensTurns, multiply } from './view.js';
+import { Matcher, Pair, View, follow, fromView, lensTurns, multiply } from './view.js';
 
 const $ = id => document.getElementById(id);
 const STYLES = { natural: [0.3, 50], steady: [1, 100], glide: [4, 100] };
@@ -16,6 +16,9 @@ let calibrationFile = null;    // number of the last file picked for its calibra
 let turn = 0, measured = null, seamTouched = false;
 let look = { yaw: 0, pitch: 0, fov: 90 };  // where the user looks in the 360 preview
 let dirty = false, exporting = false;
+let cut = [0, 1];              // first frame, and the one after the last
+let keys = [];                 // directions at certain frames, in order
+let shownKey = null;           // frame whose direction the sliders show
 let running = null;            // export on the graphics card
 const matcher = new Matcher();
 let matchedAt = null, light = null;
@@ -213,7 +216,9 @@ function requestOpen() {
 
 function closeClip() {
   pair?.close();
-  pair = info = poses = measured = light = matchedAt = null;
+  pair = info = poses = measured = light = matchedAt = shownKey = null;
+  keys = [];
+  $('save').hidden = $('load').hidden = true;
   seamTouched = false;
   look = { yaw: 0, pitch: 0, fov: 90 };
   hideStill();
@@ -227,6 +232,9 @@ function opened(m) {
   info = m;
   $('time').max = Math.max(0, m.frames - 1);
   $('time').value = 0;
+  cut = [0, m.frames];
+  $('save').hidden = $('load').hidden = false;
+  showCut();
   $('steady-group').disabled = !m.has_motion;
   if (!m.has_motion) setStyle('off');
   $('export').disabled = exporting;
@@ -241,6 +249,7 @@ function opened(m) {
       if (i === 0 && pair?.playing) {
         $('time').value = currentFrame();
         showClock();
+        if (currentFrame() >= cut[1] - 1 && cut[1] < info.frames) togglePlay();
       }
       dirty = true;
     });
@@ -275,6 +284,7 @@ const settings = () => ({
   yaw: num('yaw'), pitch: num('pitch'), roll: num('roll'),
   steady: steady(), feather: num('feather'), match_exposure: $('exposure').checked,
   back_adjust: ['seam-yaw', 'seam-pitch', 'seam-roll'].map(num),
+  keys, first: cut[0], frames: cut[1] - cut[0],
 });
 
 const UNITS = {
@@ -368,6 +378,7 @@ function draw() {
   requestAnimationFrame(draw);
   if (!dirty || !view || !info || !pair || pair.times.includes(null)) return;
   dirty = false;
+  if (keys.length && shownKey !== currentFrame()) showAim();
   const s = settings();
   let wanted = fromView(s.yaw, s.pitch, s.roll);
   const map = mode() === '360' && $('map').checked;
@@ -400,6 +411,7 @@ function clock(seconds) {
 }
 
 function showClock() {
+  showKeys();
   if (info) $('clock').textContent = `${clock(num('time') * info.seconds_per_frame)} / ${clock(info.frames * info.seconds_per_frame)}`;
 }
 
@@ -433,9 +445,144 @@ async function showStill() {
 function togglePlay() {
   if (!pair) return;
   hideStill();
+  if (!pair.playing && currentFrame() >= cut[1] - 1) pair.seek(cut[0] * info.seconds_per_frame);
   if (pair.playing) pair.pause();
   else pair.play().catch(e => problem(e.message));
   $('play').textContent = pair.playing ? 'Pause' : 'Play';
+}
+
+// --- Trimming and keyframes ------------------------------------------------------------
+
+const AIM = ['yaw', 'pitch', 'roll', 'fov'];
+
+function showCut() {
+  if (!info) return;
+  const place = frame => `${frame / Math.max(1, info.frames - 1) * 100}%`;
+  $('kept').style.left = place(cut[0]);
+  $('kept').style.right = `${100 - (cut[1] - 1) / Math.max(1, info.frames - 1) * 100}%`;
+  $('marks').querySelectorAll('i').forEach(i => i.remove());
+  for (const k of keys) {
+    const mark = document.createElement('i');
+    mark.style.left = place(k.frame);
+    mark.title = `Keyframe at ${clock(k.frame * info.seconds_per_frame)}`;
+    mark.onclick = () => goTo(k);
+    $('marks').append(mark);
+  }
+  const whole = cut[0] === 0 && cut[1] === info.frames;
+  $('cut-reset').disabled = whole;
+  $('cut-length').textContent = whole ? '' : `Exports ${((cut[1] - cut[0]) * info.seconds_per_frame).toFixed(1)} s`;
+  showKeys();
+}
+
+function showKeys() {
+  if (!info) return;
+  const here = keys.some(k => k.frame === currentFrame());
+  $('key-add').textContent = here ? 'Remove keyframe' : 'Add keyframe';
+  $('key-clear').hidden = !keys.length;
+  $('key-prev').disabled = !keys.some(k => k.frame < currentFrame());
+  $('key-next').disabled = !keys.some(k => k.frame > currentFrame());
+  $('key-state').textContent = keys.length
+    ? `${keys.length} keyframe${keys.length > 1 ? 's' : ''}. Changing the direction sets one here.`
+    : 'Keyframes change the direction during the video.';
+}
+
+/** Shows the direction that the keyframes give at the current frame. */
+function showAim() {
+  shownKey = currentFrame();
+  const aim = follow(keys, shownKey);
+  setSliders({ yaw: wrap(aim.yaw), pitch: aim.pitch, roll: aim.roll, fov: aim.fov });
+  showKeys();
+}
+
+function setKey() {
+  const frame = currentFrame();
+  keys = keys.filter(k => k.frame !== frame);
+  keys.push({ frame, ...Object.fromEntries(AIM.map(id => [id, num(id)])) });
+  keys.sort((a, b) => a.frame - b.frame);
+  shownKey = frame;
+  showCut();
+}
+
+/** With keyframes in use, a new direction belongs to the current frame. */
+function aimed() {
+  if (!keys.length) return;
+  if (pair?.playing) togglePlay();
+  setKey();
+}
+
+function toggleKey() {
+  if (pair?.playing) togglePlay();
+  const frame = currentFrame();
+  if (keys.some(k => k.frame === frame)) {
+    keys = keys.filter(k => k.frame !== frame);
+    shownKey = null;
+    showCut();
+  } else setKey();
+  changed();
+}
+
+function goTo(key) {
+  if (!key) return;
+  if (pair?.playing) togglePlay();
+  hideStill();
+  $('time').value = key.frame;
+  pair?.seek(key.frame * info.seconds_per_frame);
+  showClock();
+}
+
+// --- Settings file ---------------------------------------------------------------------
+
+const SLIDERS = ['yaw', 'pitch', 'roll', 'fov', 'smoothness', 'horizon', 'sync', 'feather'];
+const SEAM = ['seam-yaw', 'seam-pitch', 'seam-roll'];
+const CHECKS = ['fixed', 'exposure'];
+const CHOICES = ['quality', 'format', 'method'];
+
+function saveSettings() {
+  const values = ids => Object.fromEntries(ids.map(id => [id, num(id)]));
+  const data = {
+    fusionstitch: 1, mode: mode(), style: style(), sliders: values(SLIDERS),
+    // The measured seam belongs to the clip, so only a manual one is kept.
+    seam: seamTouched ? values(SEAM) : null,
+    checks: Object.fromEntries(CHECKS.map(id => [id, $(id).checked])),
+    export: Object.fromEntries([...CHOICES, 'size'].map(id => [id, $(id).value])),
+    cut: cut[0] === 0 && cut[1] === info.frames ? null : cut, keys,
+  };
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  link.download = `fusion_${clip.number}${clip.part ? `_part${clip.part + 1}` : ''}_settings.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+}
+
+function loadSettings(data) {
+  if (data?.fusionstitch !== 1) throw Error('not a settings file');
+  const number = v => typeof v === 'number' && Number.isFinite(v);
+  const frame = v => Math.max(0, Math.min(info.frames - 1, Math.round(v)));
+  const sliders = (ids, from) => setSliders(Object.fromEntries(ids.filter(id => number(from?.[id])).map(id => [id, from[id]])));
+  // Everything is checked first, so that a bad file changes nothing.
+  const newKeys = (data.keys || []).map(k => {
+    if (![k.frame, ...AIM.map(id => k[id])].every(number)) throw Error('bad keyframe');
+    return { frame: frame(k.frame), ...Object.fromEntries(AIM.map(id => [id, k[id]])) };
+  });
+  const newCut = data.cut ? [frame(data.cut[0]), frame(data.cut[1] - 1) + 1] : [0, info.frames];
+  if (!newCut.every(number) || newCut[0] >= newCut[1]) throw Error('bad range');
+  if (['360', 'flat'].includes(data.mode)) document.querySelector(`[name=mode][value="${data.mode}"]`).checked = true;
+  if (info.has_motion && ['off', ...Object.keys(STYLES)].includes(data.style)) setStyle(data.style);
+  sliders(SLIDERS, data.sliders);
+  for (const id of CHECKS) if (typeof data.checks?.[id] === 'boolean') $(id).checked = data.checks[id];
+  if (data.seam) { sliders(SEAM, data.seam); seamTouched = true; showSeam(); }
+  showMode();
+  for (const id of [...CHOICES, 'size']) {
+    if ([...$(id).options].some(o => o.value === data.export?.[id])) $(id).value = data.export[id];
+  }
+  methodChosen = Boolean(data.export?.method);
+  keys = newKeys.sort((a, b) => a.frame - b.frame).filter((k, i, all) => k.frame !== all[i + 1]?.frame);
+  cut = newCut;
+  shownKey = null;
+  showCut();
+  showMethod();
+  loadPoses();
+  changed();
 }
 
 // --- Export ------------------------------------------------------------------------------
@@ -554,6 +701,23 @@ $('mute').onclick = () => {
 };
 $('time').oninput = () => { hideStill(); pair?.seek(num('time') * info.seconds_per_frame); showClock(); };
 $('full').onclick = showStill;
+$('cut-start').onclick = () => { cut = [currentFrame(), Math.max(cut[1], currentFrame() + 1)]; showCut(); };
+$('cut-end').onclick = () => { cut = [Math.min(cut[0], currentFrame()), currentFrame() + 1]; showCut(); };
+$('cut-reset').onclick = () => { cut = [0, info.frames]; showCut(); };
+$('key-add').onclick = toggleKey;
+$('key-prev').onclick = () => goTo(keys.findLast(k => k.frame < currentFrame()));
+$('key-next').onclick = () => goTo(keys.find(k => k.frame > currentFrame()));
+$('key-clear').onclick = () => { keys = []; showCut(); changed(); };
+$('save').onclick = saveSettings;
+$('pick-settings').onchange = async e => {
+  const [file] = e.target.files;
+  e.target.value = '';
+  if (!file) return;
+  try {
+    loadSettings(JSON.parse(await file.text()));
+    problem('');
+  } catch { problem('This file has no usable FusionStitch settings.'); }
+};
 $('export').onclick = startExport;
 $('cancel').onclick = () => { running?.stop(); send({ type: 'cancel' }); };
 for (const id of ['size', 'quality', 'format']) $(id).onchange = showMethod;
@@ -563,11 +727,12 @@ $('seam-auto').onclick = () => { useMeasured(); showSeam(); };
 document.querySelectorAll('[name=mode]').forEach(r => { r.onchange = showMode; });
 document.querySelectorAll('[name=style]').forEach(r => { r.onchange = () => { setStyle(r.value); changed(); loadPoses(); }; });
 document.querySelectorAll('[data-yaw]').forEach(b => {
-  b.onclick = () => { setSliders({ yaw: b.dataset.yaw }); look.yaw = look.pitch = 0; changed(); };
+  b.onclick = () => { setSliders({ yaw: b.dataset.yaw }); look.yaw = look.pitch = 0; aimed(); changed(); };
 });
 document.querySelectorAll('.slider input').forEach(input => {
   input.oninput = () => {
     showValue(input);
+    if (AIM.includes(input.id)) aimed();
     if (input.id.startsWith('seam-')) { seamTouched = true; showSeam(); }
     changed();
     if (['smoothness', 'horizon', 'sync'].includes(input.id)) loadPoses();
@@ -592,6 +757,7 @@ $('picture').onpointermove = e => {
       yaw: wrap(num('yaw') - dx * degrees),
       pitch: Math.max(-90, Math.min(90, num('pitch') + dy * degrees)),
     });
+    aimed();
   } else {
     look.yaw = wrap(look.yaw - dx * degrees);
     look.pitch = Math.max(-90, Math.min(90, look.pitch + dy * degrees));
@@ -601,7 +767,10 @@ $('picture').onpointermove = e => {
 $('picture').addEventListener('wheel', e => {
   e.preventDefault();
   const step = Math.sign(e.deltaY) * 4;
-  if (mode() === 'flat') setSliders({ fov: num('fov') + step });
+  if (mode() === 'flat') {
+    setSliders({ fov: num('fov') + step });
+    aimed();
+  }
   else look.fov = Math.max(30, Math.min(130, look.fov + step));
   changed();
 }, { passive: false });

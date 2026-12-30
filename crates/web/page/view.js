@@ -251,6 +251,17 @@ export class View {
   }
 }
 
+/** Direction at a frame, gliding between keyframes. Mirrors aim.rs. */
+export function follow(keys, frame) {
+  const next = keys.findIndex(k => k.frame > frame);
+  if (next <= 0) return { ...(next === 0 ? keys[0] : keys[keys.length - 1]), frame };
+  const [a, b] = [keys[next - 1], keys[next]];
+  const x = (frame - a.frame) / (b.frame - a.frame), t = x * x * (3 - 2 * x);
+  const glide = name => a[name] + (b[name] - a[name]) * t;
+  const turn = (((b.yaw - a.yaw + 180) % 360) + 360) % 360 - 180;
+  return { frame, yaw: a.yaw + turn * t, pitch: glide('pitch'), roll: glide('roll'), fov: glide('fov') };
+}
+
 const rows = (list, at) => [0, 3, 6].map(i => [...list.subarray(at + i, at + i + 3)]);
 
 /** Rotation from the picture to each lens. `frames`: frame number shown by each

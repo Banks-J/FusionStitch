@@ -52,8 +52,9 @@ white in one lens can't be recovered, so a visible edge can remain there.
 - Recordings stay on the browser's machine. The page sends the parts the backend
   asks for, which are held in memory only. Mounting a folder read-only on the
   backend will be possible too.
-- The container keeps nothing. Clip settings will be saved to and loaded from a
-  small file through the browser.
+- The container keeps nothing. Clip settings are saved to and loaded from a
+  small file through the browser. It holds no names, locations or calibration, but
+  its suggested file name includes the clip number.
 - The root filesystem is read-only, and working files go to `tmpfs`.
 - FFmpeg exchanges frames with the backend through pipes, not files.
 - Exports stream to the browser as a normal download, so nothing is written on
@@ -123,7 +124,8 @@ steadier view from it.
    uncorrected sensor errors both contribute.
 3. Smooth the direction. The whole recording is known, so smoothing looks ahead
    as well as back and doesn't lag.
-4. Add the user's offset, such as 180° to face backwards. Keyframes are planned.
+4. Add the user's direction, such as 180° to face backwards. With keyframes, it
+   glides from one to the next (`aim.rs`, and `follow` in `view.js`).
 
 | Option | Effect |
 | --- | --- |

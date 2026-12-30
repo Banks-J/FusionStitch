@@ -54,6 +54,7 @@ fn job(paths: &[std::path::PathBuf; 3], size: (usize, usize)) -> Job {
         size,
         match_exposure: true,
         track: None,
+        keys: Vec::new(),
         first: 0,
         limit: None,
     }

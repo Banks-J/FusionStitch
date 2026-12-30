@@ -41,10 +41,18 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 #stage { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #000; }
 #picture { flex: 1; width: 100%; min-height: 0; cursor: grab; touch-action: none; }
 #picture:active { cursor: grabbing; }
-#still { position: absolute; inset: 0 0 3.2rem; width: 100%; height: calc(100% - 3.2rem); object-fit: contain; background: #000; }
+#still { position: absolute; inset: 0 0 6.6rem; width: 100%; height: calc(100% - 6.6rem); object-fit: contain; background: #000; }
 #stage-note { position: absolute; top: .8rem; left: 50%; transform: translateX(-50%); margin: 0;
   padding: .3rem .8rem; border-radius: 6px; background: #000b; pointer-events: none; max-width: 90%; }
 #stage-note:empty { display: none; }
+#cut { height: 3.4rem; display: flex; align-items: center; gap: .6rem; padding: .7rem .8rem 0; background: var(--panel);
+  position: relative; }
+#marks { position: absolute; top: .25rem; left: .8rem; right: .8rem; height: .45rem; border-radius: 3px; background: #0008; }
+#kept { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: #4aa8ff66; }
+#marks i { position: absolute; top: -.1rem; width: .65rem; height: .65rem; margin-left: -.32rem; background: var(--warn);
+  transform: rotate(45deg); cursor: pointer; }
+#cut-length { color: var(--quiet); font-variant-numeric: tabular-nums; }
+.buttons .wide { flex: 4; }
 #transport { height: 3.2rem; display: flex; align-items: center; gap: .7rem; padding: 0 .8rem; background: var(--panel); }
 #transport input { flex: 1; min-width: 4rem; }
 #clock { font-variant-numeric: tabular-nums; color: var(--quiet); white-space: nowrap; }

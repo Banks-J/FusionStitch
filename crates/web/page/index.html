@@ -11,6 +11,8 @@
 <header>
   <h1>FusionStitch <small id="version"></small></h1>
   <span id="clip-name"></span>
+  <button id="save" hidden>Save settings</button>
+  <label class="button" id="load" hidden>Load settings<input type="file" id="pick-settings" accept=".json"></label>
   <button id="back-to-clips" hidden>All clips</button>
 </header>
 
@@ -33,6 +35,13 @@
     <canvas id="picture"></canvas>
     <img id="still" alt="Frame in export quality" hidden>
     <p id="stage-note" role="status"></p>
+    <div id="cut">
+      <div id="marks" aria-hidden="true"><div id="kept"></div></div>
+      <button id="cut-start">Start here</button>
+      <button id="cut-end">End here</button>
+      <button id="cut-reset" disabled>Whole clip</button>
+      <span id="cut-length"></span>
+    </div>
     <div id="transport">
       <button id="play" aria-label="Play">Play</button>
       <input type="range" id="time" min="0" max="1" step="1" value="0" aria-label="Position">
@@ -72,6 +81,13 @@
         <input type="range" id="pitch" step="0.1" min="-90" max="90" value="0"><output></output></label>
       <label class="slider">Tilt
         <input type="range" id="roll" min="-90" max="90" value="0"><output></output></label>
+      <p id="key-state" class="quiet" role="status"></p>
+      <p class="buttons">
+        <button id="key-prev" aria-label="Previous keyframe">&lt;</button>
+        <button id="key-add" class="wide">Add keyframe</button>
+        <button id="key-next" aria-label="Next keyframe">&gt;</button>
+      </p>
+      <button id="key-clear" hidden>Remove all keyframes</button>
     </fieldset>
 
     <fieldset id="steady-group">

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Stitching engine for GoPro Fusion footage.
 
+pub mod aim;
 pub mod calib;
 pub mod clips;
 pub mod exposure;
