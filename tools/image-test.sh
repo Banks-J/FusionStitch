@@ -41,3 +41,19 @@ curl -sf http://localhost:18080/ | grep -q "<title>FusionStitch</title>"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: example.org' http://localhost:18080/)" = 403 ]
 "${ENGINE:-docker}" stop -t 5 "$id" >/dev/null
 echo "web interface: ok"
+
+# With a password, everything but the login page is closed, and HTTPS is on.
+id=$("${ENGINE:-docker}" run -d --rm --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --tmpfs /tmp -p 127.0.0.1:18080:8080 \
+  -e FUSIONSTITCH_PASSWORD="for testing" "$image")
+status() { curl -sk -o /dev/null -w '%{http_code}' "$@"; }
+for _ in $(seq 20); do
+  [ "$(status https://localhost:18080/login.html)" = 200 ] && break
+  sleep 0.5
+done
+[ "$(status https://localhost:18080/app.js)" = 401 ]
+[ "$(status -H 'content-type: application/json' -d '{"password":"wrong one"}' \
+  https://localhost:18080/login)" = 401 ]
+[ "$(status -H 'content-type: application/json' -d '{"password":"for testing"}' \
+  https://localhost:18080/login)" = 200 ]
+echo "login: ok"

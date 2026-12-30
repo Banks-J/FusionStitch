@@ -70,8 +70,8 @@ the sound. It assumes that no frames are lost between chapters.
 - FFmpeg exchanges frames with the backend through pipes, not files.
 - Exports stream to the browser as a normal download, so nothing is written on
   the machine running the container.
-- It runs without root, and is published on the local machine only. Network
-  access will come with a login.
+- It runs without root, and is published on the local machine only unless a
+  password is set.
 
 Swap can still move `tmpfs` contents to disk, unless the host limits it.
 
@@ -120,8 +120,20 @@ complete file.
 
 ## Access
 
-There is no login yet. The server answers only to local host names and to
-requests from its own page, which also stops other websites from using it.
+Without a password, the server answers only to local host names and to requests from
+its own page. That also stops other websites from using it.
+
+`FUSIONSTITCH_PASSWORD` opens it to other computers (`login.rs`):
+
+- Everything except the login page needs a login cookie. Wrong guesses are answered one
+  at a time, a second apart.
+- The connection switches to HTTPS with a certificate made at start, because browsers
+  offer WebCodecs only on secure pages. HTTP/2 is off, as the origin check needs the
+  Host header.
+- Logins are kept in memory and end with the program.
+
+FFmpeg fetches recordings through a second address that only the same computer (or
+container) can reach.
 
 ## Stabilisation
 

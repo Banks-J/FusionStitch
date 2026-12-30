@@ -31,7 +31,7 @@ function problem(text) {
 // --- Connection -------------------------------------------------------------
 
 function connect() {
-  socket = new WebSocket(`ws://${location.host}/ws`);
+  socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   socket.binaryType = 'arraybuffer';
   socket.onmessage = event => handle(JSON.parse(event.data));
   socket.onclose = () => {

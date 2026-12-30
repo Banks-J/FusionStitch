@@ -29,8 +29,11 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Start the web interface
+    ///
+    /// Only this computer can use it, unless the environment variable
+    /// FUSIONSTITCH_PASSWORD is set. Then others can log in, over HTTPS.
     Serve {
-        /// Address to listen on. There is no login, so keep it local
+        /// Address to listen on
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: std::net::SocketAddr,
     },
@@ -154,7 +157,10 @@ fn main() {
 
 fn run(command: Command) -> Result<(), Box<dyn Error>> {
     match command {
-        Command::Serve { listen } => fusionstitch_web::serve(listen)?,
+        Command::Serve { listen } => {
+            let password = std::env::var("FUSIONSTITCH_PASSWORD").ok().filter(|p| !p.is_empty());
+            fusionstitch_web::serve(fusionstitch_web::Options { listen, password })?
+        }
         Command::Scan { folder } => {
             for clip in clips::scan(&folder)? {
                 let state = if clip.is_complete() {

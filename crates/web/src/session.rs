@@ -2,7 +2,7 @@
 //! One open browser page. Recordings stay on the browser's side; the page sends
 //! the pieces that are asked for.
 
-use crate::{api, Shared};
+use crate::{api, new_token, Shared};
 use axum::extract::ws::{Message, WebSocket};
 use bytes::Bytes;
 use fusionstitch_core::{calib::Calibration, motion::Motion, video::Input};
@@ -81,12 +81,6 @@ enum Incoming {
 
 /// Marks a binary message as a video packet instead of an answer.
 const PACKET: u32 = u32::MAX;
-
-fn new_token() -> String {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("the system provides random numbers");
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 pub async fn run(app: Shared, socket: WebSocket) {
     let (mut send, mut receive) = socket.split();

@@ -27,9 +27,23 @@ left out of it.
 Some cutting tools remove the lens calibration from recordings. The page then
 asks for any uncut recording from the same camera.
 
+## Use from other computers
+
+By default, only the computer that runs FusionStitch can use it. To allow others on
+your network, set a password of at least 8 characters and publish the port to
+everyone:
+
+```
+docker run --rm -p 8080:8080 -e FUSIONSTITCH_PASSWORD='choose a long one' IMAGE
+```
+
+Then open `https://ADDRESS-OF-THAT-COMPUTER:8080`. It uses HTTPS, as browsers need that
+for exports on the graphics card. The certificate is made at every start, so your
+browser warns about it. Recordings are still read from the computer with the browser.
+This is meant for home networks, not for the open internet.
+
 ## Not there yet
 
-- Use from another computer, which needs a login
 - Photos, spatial audio, rolling shutter correction, and alignment of objects
   close to the seam
 

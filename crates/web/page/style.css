@@ -81,3 +81,7 @@ progress { width: 100%; accent-color: var(--accent); }
   #editor { grid-template-columns: 1fr; }
   #stage { height: 60vh; }
 }
+#login { margin: auto; padding: 2rem; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; width: 20rem; }
+#login h1 { margin-bottom: 1rem; }
+#login input { width: 100%; margin: .3rem 0 .6rem; padding: .45rem; font: inherit; color: var(--text);
+  background: var(--back); border: 1px solid var(--line); border-radius: 6px; }
